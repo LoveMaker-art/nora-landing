@@ -1,0 +1,140 @@
+{
+  "schema": "tavern-telemetry/1",
+  "timezone": "Asia/Shanghai",
+  "maxBytes": 8192,
+  "dayWindow": {
+    "pastDays": 14,
+    "futureDays": 1
+  },
+  "sentAtWindowMs": {
+    "pastMs": 1209600000,
+    "futureMs": 300000
+  },
+  "limits": {
+    "maxCount": 1000000,
+    "maxDurationMs": 86400000
+  },
+  "patterns": {
+    "install_id": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+    "day": "^\\d{4}-\\d{2}-\\d{2}$",
+    "version": "^[a-zA-Z0-9v._-]{1,48}$",
+    "st_version": "^[a-zA-Z0-9._-]{1,32}$"
+  },
+  "channels": [
+    "beta",
+    "stable"
+  ],
+  "platforms": [
+    "clawnest",
+    "local",
+    "unknown"
+  ],
+  "devices": [
+    "ios",
+    "android",
+    "desktop",
+    "unknown"
+  ],
+  "assetBuckets": {
+    "char_bucket": [
+      "0",
+      "1",
+      "2-5",
+      "6+"
+    ],
+    "worldbook_bucket": [
+      "0",
+      "1+"
+    ],
+    "preset_bucket": [
+      "0",
+      "1+"
+    ],
+    "max_turns_bucket": [
+      "0",
+      "1-9",
+      "10-49",
+      "50+"
+    ]
+  },
+  "fields": {
+    "root": [
+      "schema",
+      "install_id",
+      "day",
+      "channel",
+      "version",
+      "st_version",
+      "platform",
+      "sent_at",
+      "st_boot",
+      "st_api_setup",
+      "st_card_import",
+      "st_chat_turn",
+      "st_asset_snapshot",
+      "nora_mcp_assist"
+    ],
+    "st_boot": [
+      "opens",
+      "ready_count",
+      "bounce_count",
+      "sw_cached_count",
+      "ready_ms_p50",
+      "ready_ms_p95",
+      "device_counts"
+    ],
+    "device_counts": [
+      "ios",
+      "android",
+      "desktop",
+      "unknown"
+    ],
+    "st_api_setup": [
+      "attempts",
+      "ok_count",
+      "fail_count"
+    ],
+    "st_card_import": [
+      "web_ui_ok",
+      "web_ui_fail",
+      "nora_mcp_ok",
+      "nora_mcp_fail",
+      "err_compressed_photo",
+      "err_invalid_format",
+      "err_other"
+    ],
+    "st_chat_turn": [
+      "total",
+      "ok_count",
+      "err_4xx",
+      "err_5xx",
+      "aborted_count",
+      "stream_count",
+      "non_stream_count",
+      "dur_lt10s",
+      "dur_s10_30",
+      "dur_s30_60",
+      "dur_s60_120",
+      "dur_gt120s",
+      "ttfb_p50_ms",
+      "ttfb_p95_ms"
+    ],
+    "st_asset_snapshot": [
+      "char_bucket",
+      "worldbook_bucket",
+      "preset_bucket",
+      "max_turns_bucket"
+    ],
+    "nora_mcp_assist": [
+      "card_search_ok",
+      "card_search_fail",
+      "card_import_ok",
+      "card_import_fail",
+      "ext_install_ok",
+      "ext_install_fail",
+      "chat_companion_ok",
+      "config_help_ok",
+      "config_help_fail"
+    ]
+  }
+}
