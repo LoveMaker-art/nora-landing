@@ -175,7 +175,7 @@ async function readBody(request) {
     bytes.set(chunk, offset);
     offset += chunk.length;
   }
-  return JSON.parse(new TextDecoder().decode(bytes));
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
 }
 
 const UPSERT_INSTALLATION_SQL = `
@@ -365,7 +365,7 @@ export async function collectTavern(request, env, hash = defaultHash, now = Date
     return json({ error: 'invalid_payload' }, 400);
   }
 
-  const installHash = await hash(`tavern:${data.install_id}`, env.VISITOR_HASH_SECRET);
+  const installHash = await hash(`tavern:${data.install_id.toLowerCase()}`, env.VISITOR_HASH_SECRET);
   const clampedSentAt = Math.min(data.sent_at, now);
   const boot = data.st_boot;
   const api = data.st_api_setup;

@@ -1219,4 +1219,122 @@ test('empty database returns well-formed zero/null stats without errors or NaN',
   f.db.close();
 });
 
+test('cohort activation_funnel stays invariant to query `to` by bounding each installation to its 0..28 day window', async () => {
+  const f = setupWorker();
+  const d0 = '2026-11-01';
+  const d40 = addDays(d0, 40); // 2026-12-11
+  const queryNow = Date.parse('2026-12-15T12:00:00+08:00');
+  const id = crypto.randomUUID();
+
+  // Day 0: only boot_ready (no api_setup, no card_ready)
+  await f.ingest(zeroPayload(id, d0));
+  // Day 40 (> 28d after first_seen_day): completes api_setup & card_ready
+  await f.ingest(zeroPayload(id, d40, {
+    st_api_setup: { attempts: 1, ok_count: 1, fail_count: 0 },
+    st_card_import: {
+      web_ui_ok: 1, web_ui_fail: 0, nora_mcp_ok: 0, nora_mcp_fail: 0,
+      err_compressed_photo: 0, err_invalid_format: 0, err_other: 0,
+    },
+  }));
+
+  const narrow = await (await f.directStats('from=2026-11-01&to=2026-11-01', queryNow)).json();
+  const wide = await (await f.directStats('from=2026-11-01&to=2026-12-15', queryNow)).json();
+
+  assert.deepEqual(narrow.activation_funnel.counts, {
+    opened: 1,
+    boot_ready: 1,
+    api_setup: 0,
+    card_ready: 0,
+    aha_3turns_48h: 0,
+  });
+  assert.deepEqual(wide.activation_funnel.counts, narrow.activation_funnel.counts);
+  f.db.close();
+});
+
+test('normalizes UUID v4 casing before HMAC hashing and rejects invalid UTF-8 byte streams with 400', async () => {
+  const f = setup();
+  const now = Date.parse('2026-12-15T10:00:00Z');
+  const lowerId = crypto.randomUUID().toLowerCase();
+  const upperId = lowerId.toUpperCase();
+  assert.notEqual(lowerId, upperId);
+
+  const pUpper = payload({
+    install_id: upperId,
+    sent_at: now - 60000,
+    st_boot: {
+      opens: 2, ready_count: 2, bounce_count: 0, sw_cached_count: 1,
+      ready_ms_p50: 1000, ready_ms_p95: 2000,
+      device_counts: { ios: 2, android: 0, desktop: 0, unknown: 0 },
+    },
+  }, now);
+  const pLower = payload({
+    install_id: lowerId,
+    sent_at: now,
+    st_boot: {
+      opens: 5, ready_count: 4, bounce_count: 1, sw_cached_count: 3,
+      ready_ms_p50: 900, ready_ms_p95: 1800,
+      device_counts: { ios: 5, android: 0, desktop: 0, unknown: 0 },
+    },
+  }, now);
+
+  assert.equal((await f.post(pUpper, { now })).status, 202);
+  assert.equal((await f.post(pLower, { now })).status, 202);
+
+  const expectedHash = await hmacSha256Hex(`tavern:${lowerId}`, f.env.VISITOR_HASH_SECRET);
+  const installs = f.db.prepare('SELECT * FROM tavern_installations').all();
+  const rollups = f.db.prepare('SELECT * FROM tavern_daily_rollups').all();
+  assert.equal(installs.length, 1);
+  assert.equal(rollups.length, 1);
+  assert.equal(installs[0].install_hash, expectedHash);
+  assert.equal(rollups[0].install_hash, expectedHash);
+  assert.equal(rollups[0].boot_opens, 5);
+  assert.equal(rollups[0].boot_bounce_count, 1);
+
+  // Invalid UTF-8 byte stream inside an otherwise syntactically valid JSON string
+  // must fail at UTF-8 decoding (invalid_body, HTTP 400) rather than silently substituting U+FFFD
+  const prefix = enc.encode('{"version":"v1');
+  const suffix = enc.encode('"}');
+  const invalidUtf8 = new Uint8Array(prefix.length + 2 + suffix.length);
+  invalidUtf8.set(prefix, 0);
+  invalidUtf8.set([0xff, 0xfe], prefix.length);
+  invalidUtf8.set(suffix, prefix.length + 2);
+  const badRes = await collectTavern(
+    new Request('https://noratavern.com/api/tavern/events', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: invalidUtf8,
+    }),
+    f.env,
+    hmacSha256Hex,
+    now,
+  );
+  assert.equal(badRes.status, 400);
+  assert.deepEqual(await badRes.json(), { error: 'invalid_body' });
+  f.db.close();
+});
+
+test('guardrails_l2 boot latency_samples counts rollups where ready_ms_p50 is null and ready_ms_p95 is non-null', async () => {
+  const f = setupWorker();
+  const day = '2026-12-10';
+  const queryNow = Date.parse('2026-12-15T12:00:00+08:00');
+
+  await f.ingest(zeroPayload(crypto.randomUUID(), day, {
+    st_boot: {
+      opens: 4, ready_count: 4, bounce_count: 0, sw_cached_count: 2,
+      ready_ms_p50: null,
+      ready_ms_p95: 2500,
+      device_counts: { ios: 4, android: 0, desktop: 0, unknown: 0 },
+    },
+  }));
+
+  const data = await (await f.directStats(`from=${day}&to=${day}`, queryNow)).json();
+  assert.equal(data.guardrails_l2.boot.overall.ready_ms_p50, null);
+  assert.equal(data.guardrails_l2.boot.overall.ready_ms_p95, 2500);
+  assert.equal(data.guardrails_l2.boot.overall.latency_samples, 1);
+  assert.equal(data.guardrails_l2.boot.by_device.ios.latency_samples, 1);
+  assert.equal(data.guardrails_l2.boot.by_device.ios.ready_ms_p95, 2500);
+  f.db.close();
+});
+
+
 

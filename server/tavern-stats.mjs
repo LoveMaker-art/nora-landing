@@ -166,7 +166,7 @@ function summarizeCohort(installations, rollups, todayMs) {
     for (const r of rows) {
       const rDayMs = shanghaiDateMs(r.day);
       const offset = Math.round((rDayMs - d0Ms) / DAY);
-      if (offset < 0) continue;
+      if (offset < 0 || offset > 28) continue;
 
       if (r.boot_opens >= 1) hasOpened = true;
       if (r.boot_ready_count >= 1) hasBootReady = true;
@@ -341,7 +341,7 @@ function finalizeBootAcc(acc) {
     sw_cache_hit_rate: rate(acc.sw_cached_count, acc.opens),
     ready_ms_p50: percentile(acc.p50Samples, 0.5),
     ready_ms_p95: percentile(acc.p95Samples, 0.95),
-    latency_samples: acc.p50Samples.length,
+    latency_samples: Math.max(acc.p50Samples.length, acc.p95Samples.length),
   };
 }
 
@@ -598,7 +598,9 @@ export async function tavernStats(request, env, now = Date.now()) {
      FROM tavern_installations i
      JOIN tavern_daily_rollups r ON r.install_hash = i.install_hash
      WHERE i.first_seen_day >= ? AND i.first_seen_day <= ?${instAliasWhere}
-       AND r.day >= i.first_seen_day AND r.day <= ?`,
+       AND r.day >= i.first_seen_day
+       AND r.day <= date(i.first_seen_day, '+28 days')
+       AND r.day <= ?`,
   ).bind(...instBindings, cohortRollupEnd);
 
   const qPeriodRollups = env.DB.prepare(
