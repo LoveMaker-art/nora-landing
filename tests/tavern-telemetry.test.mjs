@@ -4,6 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import contract from '../server/tavern-contract.json' with { type: 'json' };
 import { collectTavern, primaryDevice, validTavernEvent } from '../server/tavern.mjs';
+import { tavernStats } from '../server/tavern-stats.mjs';
+import worker from '../server/worker.mjs';
 
 const DAY = 86400000;
 const TZ_OFFSET = 8 * 3600000;
@@ -545,4 +547,676 @@ test('supports default HMAC helper, non-batch DB fallback, and backfills null pe
   assert.equal(row.mcp_chat_companion_ok, 3);
   f.db.close();
 });
+
+// ==================== Stage 2 (US-005 & Worker Routing) ====================
+
+function shanghaiNoonMs(day) {
+  return Date.parse(`${day}T12:00:00+08:00`);
+}
+
+function addDays(day, offset) {
+  return shanghaiDay(Date.parse(`${day}T00:00:00+08:00`) + offset * DAY);
+}
+
+function zeroPayload(installId, day, overrides = {}) {
+  const sentAt = overrides.sent_at ?? shanghaiNoonMs(day);
+  return {
+    schema: 'tavern-telemetry/1',
+    install_id: installId,
+    day,
+    channel: 'beta',
+    version: 'v2.7.0',
+    st_version: '1.12.10',
+    platform: 'clawnest',
+    sent_at: sentAt,
+    st_boot: {
+      opens: 1,
+      ready_count: 1,
+      bounce_count: 0,
+      sw_cached_count: 0,
+      ready_ms_p50: 1000,
+      ready_ms_p95: 2000,
+      device_counts: { ios: 0, android: 0, desktop: 1, unknown: 0 },
+    },
+    st_api_setup: { attempts: 0, ok_count: 0, fail_count: 0 },
+    st_card_import: {
+      web_ui_ok: 0,
+      web_ui_fail: 0,
+      nora_mcp_ok: 0,
+      nora_mcp_fail: 0,
+      err_compressed_photo: 0,
+      err_invalid_format: 0,
+      err_other: 0,
+    },
+    st_chat_turn: {
+      total: 0,
+      ok_count: 0,
+      err_4xx: 0,
+      err_5xx: 0,
+      aborted_count: 0,
+      stream_count: 0,
+      non_stream_count: 0,
+      dur_lt10s: 0,
+      dur_s10_30: 0,
+      dur_s30_60: 0,
+      dur_s60_120: 0,
+      dur_gt120s: 0,
+      ttfb_p50_ms: null,
+      ttfb_p95_ms: null,
+    },
+    st_asset_snapshot: null,
+    nora_mcp_assist: {
+      card_search_ok: 0,
+      card_search_fail: 0,
+      card_import_ok: 0,
+      card_import_fail: 0,
+      ext_install_ok: 0,
+      ext_install_fail: 0,
+      chat_companion_ok: 0,
+      config_help_ok: 0,
+      config_help_fail: 0,
+    },
+    ...overrides,
+  };
+}
+
+function setupWorker() {
+  const f = setup();
+  f.env.STATS_READ_KEY = 'tavern-read-secret';
+  const ingest = async (p, now = p.sent_at) => {
+    const res = await collectTavern(
+      new Request('https://noratavern.com/api/tavern/events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(p),
+      }),
+      f.env,
+      hmacSha256Hex,
+      now,
+    );
+    assert.equal(res.status, 202);
+  };
+  const getStats = (query, { auth = 'Bearer tavern-read-secret' } = {}) =>
+    worker.fetch(
+      new Request(`https://noratavern.com/api/tavern/stats?${query}`, {
+        headers: auth ? { Authorization: auth } : {},
+      }),
+      f.env,
+    );
+  const directStats = (query, now = Date.now()) =>
+    tavernStats(new Request(`https://noratavern.com/api/tavern/stats?${query}`), f.env, now);
+  return { ...f, ingest, getStats, directStats };
+}
+
+function makeCache() {
+  const data = new Map();
+  return {
+    async match(key) {
+      const row = data.get(String(key));
+      return row && row.until > Date.now() ? row.response.clone() : undefined;
+    },
+    async put(key, response) {
+      const seconds = Number(response.headers.get('Cache-Control').match(/max-age=(\d+)/)[1]);
+      data.set(String(key), { response: response.clone(), until: Date.now() + seconds * 1000 });
+    },
+  };
+}
+
+test('worker mounts POST /api/tavern/events and GET /api/tavern/stats with Bearer auth, range/filter validation, and aggregateRead cache', async t => {
+  const f = setupWorker();
+  const now = Date.parse('2026-12-15T08:00:00Z');
+  t.mock.method(Date, 'now', () => now);
+
+  // POST via worker.fetch
+  const p = payload({}, now);
+  const postRes = await worker.fetch(
+    new Request('https://noratavern.com/api/tavern/events', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(p),
+    }),
+    f.env,
+  );
+  assert.equal(postRes.status, 202);
+  assert.deepEqual(await postRes.json(), { accepted: true });
+
+  // Auth enforcement (401)
+  assert.equal((await f.getStats('from=2026-12-15&to=2026-12-15', { auth: '' })).status, 401);
+  assert.equal((await f.getStats('from=2026-12-15&to=2026-12-15', { auth: 'Bearer wrong' })).status, 401);
+  const noKeyRes = await worker.fetch(
+    new Request('https://noratavern.com/api/tavern/stats?from=2026-12-15&to=2026-12-15', {
+      headers: { Authorization: 'Bearer tavern-read-secret' },
+    }),
+    { DB: f.env.DB },
+  );
+  assert.equal(noKeyRes.status, 401);
+
+  // Missing DB -> 503
+  const noDbRes = await worker.fetch(
+    new Request('https://noratavern.com/api/tavern/stats?from=2026-12-15&to=2026-12-15', {
+      headers: { Authorization: 'Bearer tavern-read-secret' },
+    }),
+    { STATS_READ_KEY: 'tavern-read-secret' },
+  );
+  assert.equal(noDbRes.status, 503);
+
+  // Range & filter validation (400)
+  for (const badQuery of [
+    '',
+    'from=2026-12-15',
+    'from=2026-12-16&to=2026-12-15', // inverted
+    'from=2026-09-13&to=2026-12-15', // 94 days (> 93)
+    'from=2026-02-30&to=2026-03-01', // invalid date
+    'from=2026-12-15&to=2026-12-15&channel=canary',
+    'from=2026-12-15&to=2026-12-15&version=https://evil',
+  ]) {
+    assert.equal((await f.getStats(badQuery)).status, 400, `expected 400 for query: ${badQuery}`);
+  }
+
+  // Exact 93-day inclusive range succeeds (2026-09-14 .. 2026-12-15 = 93 days)
+  assert.equal((await f.getStats('from=2026-09-14&to=2026-12-15')).status, 200);
+
+  // aggregateRead cache hit/miss & auth protection on cached responses
+  const origCaches = globalThis.caches;
+  const store = makeCache();
+  globalThis.caches = { default: store };
+  let dbCalls = 0;
+  const origPrepare = f.env.DB.prepare;
+  f.env.DB.prepare = (sql, args) => {
+    dbCalls++;
+    return origPrepare(sql, args);
+  };
+  try {
+    const first = await f.getStats('from=2026-12-15&to=2026-12-15&channel=all');
+    assert.equal(first.status, 200);
+    assert.equal(first.headers.get('X-Nora-Cache'), 'miss');
+    assert.equal(first.headers.get('Cache-Control'), 'no-store');
+    const callsAfterFirst = dbCalls;
+    assert.ok(callsAfterFirst > 0);
+
+    // Same query with reordered params hits cache without touching D1
+    const second = await f.getStats('channel=all&to=2026-12-15&from=2026-12-15');
+    assert.equal(second.status, 200);
+    assert.equal(second.headers.get('X-Nora-Cache'), 'hit');
+    assert.equal(dbCalls, callsAfterFirst);
+
+    // Unauthenticated request still gets 401 even when cached
+    assert.equal((await f.getStats('from=2026-12-15&to=2026-12-15&channel=all', { auth: '' })).status, 401);
+
+    // Different filter misses cache
+    const third = await f.getStats('from=2026-12-15&to=2026-12-15&channel=beta');
+    assert.equal(third.status, 200);
+    assert.equal(third.headers.get('X-Nora-Cache'), 'miss');
+    assert.ok(dbCalls > callsAfterFirst);
+  } finally {
+    if (origCaches === undefined) delete globalThis.caches;
+    else globalThis.caches = origCaches;
+  }
+
+  f.db.close();
+});
+
+test('activation_funnel accurately tracks opened -> boot_ready -> api_setup -> card_ready -> aha_3turns_48h', async () => {
+  const f = setupWorker();
+  const d0 = '2026-12-01';
+  const queryNow = Date.parse('2026-12-15T12:00:00+08:00');
+
+  // U1: opened only (bounced before ready)
+  await f.ingest(zeroPayload(crypto.randomUUID(), d0, {
+    st_boot: { opens: 1, ready_count: 0, bounce_count: 1, sw_cached_count: 0, ready_ms_p50: null, ready_ms_p95: null, device_counts: { ios: 1, android: 0, desktop: 0, unknown: 0 } },
+  }));
+
+  // U2: boot_ready only (API setup failed)
+  await f.ingest(zeroPayload(crypto.randomUUID(), d0, {
+    st_api_setup: { attempts: 2, ok_count: 0, fail_count: 2 },
+  }));
+
+  // U3: api_setup only (no card imported, char_bucket '0')
+  await f.ingest(zeroPayload(crypto.randomUUID(), d0, {
+    st_api_setup: { attempts: 1, ok_count: 1, fail_count: 0 },
+    st_asset_snapshot: { char_bucket: '0', worldbook_bucket: '0', preset_bucket: '0', max_turns_bucket: '0' },
+  }));
+
+  // U4: card_ready via web_ui_ok, only 2 turns in 48h, then 5 turns on D4 (NOT aha_3turns_48h)
+  const u4 = crypto.randomUUID();
+  await f.ingest(zeroPayload(u4, d0, {
+    st_api_setup: { attempts: 1, ok_count: 1, fail_count: 0 },
+    st_card_import: { web_ui_ok: 1, web_ui_fail: 0, nora_mcp_ok: 0, nora_mcp_fail: 0, err_compressed_photo: 0, err_invalid_format: 0, err_other: 0 },
+    st_chat_turn: { total: 2, ok_count: 2, err_4xx: 0, err_5xx: 0, aborted_count: 0, stream_count: 2, non_stream_count: 0, dur_lt10s: 2, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0, ttfb_p50_ms: 500, ttfb_p95_ms: 900 },
+  }));
+  await f.ingest(zeroPayload(u4, addDays(d0, 4), {
+    st_chat_turn: { total: 5, ok_count: 5, err_4xx: 0, err_5xx: 0, aborted_count: 0, stream_count: 5, non_stream_count: 0, dur_lt10s: 5, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0, ttfb_p50_ms: 500, ttfb_p95_ms: 900 },
+  }));
+
+  // U5: aha_3turns_48h across D0 (1 turn) + D1 (2 turns)
+  const u5 = crypto.randomUUID();
+  await f.ingest(zeroPayload(u5, d0, {
+    st_api_setup: { attempts: 1, ok_count: 1, fail_count: 0 },
+    st_asset_snapshot: { char_bucket: '1', worldbook_bucket: '0', preset_bucket: '0', max_turns_bucket: '1-9' },
+    st_chat_turn: { total: 1, ok_count: 1, err_4xx: 0, err_5xx: 0, aborted_count: 0, stream_count: 1, non_stream_count: 0, dur_lt10s: 1, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0, ttfb_p50_ms: 500, ttfb_p95_ms: 900 },
+  }));
+  await f.ingest(zeroPayload(u5, addDays(d0, 1), {
+    st_chat_turn: { total: 2, ok_count: 2, err_4xx: 0, err_5xx: 0, aborted_count: 0, stream_count: 2, non_stream_count: 0, dur_lt10s: 2, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0, ttfb_p50_ms: 500, ttfb_p95_ms: 900 },
+  }));
+
+  // U6: aha_3turns_48h across D0 (2 turns at 12:00) + D2 (1 turn at 08:00 = 44h <= 48h)
+  const u6 = crypto.randomUUID();
+  await f.ingest(zeroPayload(u6, d0, {
+    sent_at: Date.parse('2026-12-01T12:00:00+08:00'),
+    st_api_setup: { attempts: 1, ok_count: 1, fail_count: 0 },
+    st_card_import: { web_ui_ok: 0, web_ui_fail: 0, nora_mcp_ok: 1, nora_mcp_fail: 0, err_compressed_photo: 0, err_invalid_format: 0, err_other: 0 },
+    st_chat_turn: { total: 2, ok_count: 2, err_4xx: 0, err_5xx: 0, aborted_count: 0, stream_count: 2, non_stream_count: 0, dur_lt10s: 2, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0, ttfb_p50_ms: 500, ttfb_p95_ms: 900 },
+  }));
+  await f.ingest(zeroPayload(u6, addDays(d0, 2), {
+    sent_at: Date.parse('2026-12-03T08:00:00+08:00'),
+    st_chat_turn: { total: 1, ok_count: 1, err_4xx: 0, err_5xx: 0, aborted_count: 0, stream_count: 1, non_stream_count: 0, dur_lt10s: 1, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0, ttfb_p50_ms: 500, ttfb_p95_ms: 900 },
+  }));
+
+  // U7: D0 (2 turns at 12:00) + D2 (1 turn at 20:00 = 56h > 48h -> NOT aha_3turns_48h)
+  const u7 = crypto.randomUUID();
+  await f.ingest(zeroPayload(u7, d0, {
+    sent_at: Date.parse('2026-12-01T12:00:00+08:00'),
+    st_api_setup: { attempts: 1, ok_count: 1, fail_count: 0 },
+    st_card_import: { web_ui_ok: 1, web_ui_fail: 0, nora_mcp_ok: 0, nora_mcp_fail: 0, err_compressed_photo: 0, err_invalid_format: 0, err_other: 0 },
+    st_chat_turn: { total: 2, ok_count: 2, err_4xx: 0, err_5xx: 0, aborted_count: 0, stream_count: 2, non_stream_count: 0, dur_lt10s: 2, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0, ttfb_p50_ms: 500, ttfb_p95_ms: 900 },
+  }));
+  await f.ingest(zeroPayload(u7, addDays(d0, 2), {
+    sent_at: Date.parse('2026-12-03T20:00:00+08:00'),
+    st_chat_turn: { total: 1, ok_count: 1, err_4xx: 0, err_5xx: 0, aborted_count: 0, stream_count: 1, non_stream_count: 0, dur_lt10s: 1, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0, ttfb_p50_ms: 500, ttfb_p95_ms: 900 },
+  }));
+
+  const res = await f.directStats('from=2026-12-01&to=2026-12-01', queryNow);
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.activation_funnel.cohort_size, 7);
+  assert.deepEqual(data.activation_funnel.counts, {
+    opened: 7,
+    boot_ready: 6,
+    api_setup: 5,
+    card_ready: 4,
+    aha_3turns_48h: 2,
+  });
+  assert.deepEqual(
+    data.activation_funnel.steps.map(s => s.step),
+    ['opened', 'boot_ready', 'api_setup', 'card_ready', 'aha_3turns_48h'],
+  );
+  assert.equal(data.activation_funnel.steps[4].count, 2);
+  assert.equal(data.activation_funnel.steps[4].rate_from_previous, 2 / 4);
+  f.db.close();
+});
+
+test('retention_cohort enforces strict chat_ok_count>=1, maturity, eligible>=5 null suppression, and aha_causality ratio', async () => {
+  const f = setupWorker();
+  const d0 = '2026-11-01';
+  const queryNow = Date.parse('2026-12-15T12:00:00+08:00');
+  const activeChat = turns => ({
+    total: turns, ok_count: turns, err_4xx: 0, err_5xx: 0, aborted_count: 0,
+    stream_count: turns, non_stream_count: 0, dur_lt10s: turns, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0,
+    ttfb_p50_ms: 600, ttfb_p95_ms: 1200,
+  });
+
+  // 12 installations on 2026-11-01 (all D1/D7/D14/D28 mature as of 2026-12-15)
+  // 6 reach aha_3turns_48h (chat_ok_count=4 on D0):
+  //   - 4 retain on D1, D7, D14, D28 with chat_ok_count>=1
+  //   - 2 open on D7 with boot_opens=3, chat_ok_count=0 (MUST NOT count as retained!)
+  for (let i = 0; i < 6; i++) {
+    const id = crypto.randomUUID();
+    await f.ingest(zeroPayload(id, d0, { st_chat_turn: activeChat(4) }));
+    if (i < 4) {
+      for (const offset of [1, 7, 14, 28]) {
+        await f.ingest(zeroPayload(id, addDays(d0, offset), { st_chat_turn: activeChat(2) }));
+      }
+    } else {
+      // Boot-only on D1 and D7: chat_ok_count === 0 -> NOT retained!
+      await f.ingest(zeroPayload(id, addDays(d0, 1), { st_boot: { opens: 3, ready_count: 3, bounce_count: 0, sw_cached_count: 2, ready_ms_p50: 800, ready_ms_p95: 1200, device_counts: { ios: 0, android: 0, desktop: 3, unknown: 0 } } }));
+      await f.ingest(zeroPayload(id, addDays(d0, 7), { st_boot: { opens: 3, ready_count: 3, bounce_count: 0, sw_cached_count: 2, ready_ms_p50: 800, ready_ms_p95: 1200, device_counts: { ios: 0, android: 0, desktop: 3, unknown: 0 } } }));
+    }
+  }
+  // 6 do NOT reach aha_3turns_48h (chat_ok_count=1 on D0):
+  //   - 2 retain on D1, 1 retains on D7, 0 on D14, 0 on D28
+  for (let i = 0; i < 6; i++) {
+    const id = crypto.randomUUID();
+    await f.ingest(zeroPayload(id, d0, { st_chat_turn: activeChat(1) }));
+    if (i < 2) await f.ingest(zeroPayload(id, addDays(d0, 1), { st_chat_turn: activeChat(1) }));
+    if (i < 1) await f.ingest(zeroPayload(id, addDays(d0, 7), { st_chat_turn: activeChat(1) }));
+  }
+
+  const matureRes = await f.directStats('from=2026-11-01&to=2026-11-01', queryNow);
+  const mature = await matureRes.json();
+  const ret = mature.retention_cohort;
+  assert.equal(ret.d1.eligible, 12);
+  assert.equal(ret.d1.retained, 6);
+  assert.equal(ret.d1.rate, 6 / 12);
+  assert.equal(ret.d7.eligible, 12);
+  assert.equal(ret.d7.retained, 5);
+  assert.equal(ret.d7.rate, 5 / 12);
+  assert.equal(ret.d14.eligible, 12);
+  assert.equal(ret.d14.retained, 4);
+  assert.equal(ret.d14.rate, 4 / 12);
+  assert.equal(ret.d28.eligible, 12);
+  assert.equal(ret.d28.retained, 4);
+  assert.equal(ret.d28.rate, 4 / 12);
+
+  // aha_causality: aha_reached = 4/6, aha_not_reached = 1/6 -> ratio = 4.0
+  assert.equal(ret.aha_causality.aha_reached.eligible, 6);
+  assert.equal(ret.aha_causality.aha_reached.retained, 4);
+  assert.equal(ret.aha_causality.aha_reached.rate, 4 / 6);
+  assert.equal(ret.aha_causality.aha_not_reached.eligible, 6);
+  assert.equal(ret.aha_causality.aha_not_reached.retained, 1);
+  assert.equal(ret.aha_causality.aha_not_reached.rate, 1 / 6);
+  assert.ok(Math.abs(ret.aha_causality.d7_retention_ratio - 4) < 1e-9);
+
+  // Small cohort (< 5 eligible) -> rate must be null
+  for (let i = 0; i < 4; i++) {
+    const id = crypto.randomUUID();
+    await f.ingest(zeroPayload(id, '2026-11-05', { st_chat_turn: activeChat(3) }));
+    await f.ingest(zeroPayload(id, '2026-11-06', { st_chat_turn: activeChat(1) }));
+  }
+  const small = await (await f.directStats('from=2026-11-05&to=2026-11-05', queryNow)).json();
+  assert.equal(small.retention_cohort.d1.eligible, 4);
+  assert.equal(small.retention_cohort.d1.rate, null);
+  assert.equal(small.retention_cohort.d7.rate, null);
+  assert.equal(small.retention_cohort.aha_causality.d7_retention_ratio, null);
+
+  // Immature cohorts relative to today = 2026-12-15:
+  // 2026-12-13 cohort: D1 is 2026-12-14 (< today, mature), D7 is 2026-12-20 (immature)
+  for (let i = 0; i < 6; i++) {
+    const id = crypto.randomUUID();
+    await f.ingest(zeroPayload(id, '2026-12-13', { st_chat_turn: activeChat(3) }));
+    if (i < 3) await f.ingest(zeroPayload(id, '2026-12-14', { st_chat_turn: activeChat(2) }));
+  }
+  const partial = await (await f.directStats('from=2026-12-13&to=2026-12-13', queryNow)).json();
+  assert.equal(partial.retention_cohort.d1.eligible, 6);
+  assert.equal(partial.retention_cohort.d1.retained, 3);
+  assert.equal(partial.retention_cohort.d1.rate, 0.5);
+  assert.equal(partial.retention_cohort.d7.eligible, 0);
+  assert.equal(partial.retention_cohort.d7.rate, null);
+  assert.equal(partial.retention_cohort.d14.rate, null);
+  assert.equal(partial.retention_cohort.d28.rate, null);
+
+  // 2026-12-14 cohort: D1 is 2026-12-15 === today (not yet completed -> immature!)
+  for (let i = 0; i < 6; i++) {
+    const id = crypto.randomUUID();
+    await f.ingest(zeroPayload(id, '2026-12-14', { st_chat_turn: activeChat(3) }));
+    await f.ingest(zeroPayload(id, '2026-12-15', { st_chat_turn: activeChat(2) }));
+  }
+  const immature = await (await f.directStats('from=2026-12-14&to=2026-12-14', queryNow)).json();
+  assert.equal(immature.retention_cohort.d1.eligible, 0);
+  assert.equal(immature.retention_cohort.d1.rate, null);
+  f.db.close();
+});
+
+test('stickiness_lness, engagement_depth, and nora_attribution compute L1..L7, asset buckets, weekly median turns, and MCP vs pure ST splits', async () => {
+  const f = setupWorker();
+  const queryNow = Date.parse('2026-12-15T12:00:00+08:00');
+  const activeChat = turns => ({
+    total: turns, ok_count: turns, err_4xx: 0, err_5xx: 0, aborted_count: 0,
+    stream_count: turns, non_stream_count: 0, dur_lt10s: turns, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0,
+    ttfb_p50_ms: 500, ttfb_p95_ms: 1000,
+  });
+  const mcpAssist = {
+    card_search_ok: 1, card_search_fail: 0, card_import_ok: 1, card_import_fail: 0,
+    ext_install_ok: 0, ext_install_fail: 0, chat_companion_ok: 1, config_help_ok: 0, config_help_fail: 0,
+  };
+
+  // Seed 6 MCP users (first seen 2026-12-01, D7 = 2026-12-08 < today 2026-12-15)
+  // 4 of 6 retain on D7; in recent 7-day window [2026-12-09..2026-12-15], active with varying L-ness:
+  // User 0: active 7 days (L7), 70 turns, latest snapshot 6+/1+/1+/50+ (used MCP ONLY on D0, still attributed to with_mcp!)
+  // User 1: active 5 days (L5), 50 turns, snapshot 2-5/1+/0/10-49
+  // User 2: active 3 days (L3), 30 turns, snapshot 1/0/1+/1-9
+  // User 3: active 2 days (L2), 20 turns, snapshot 1/0/0/1-9 (plus later null snapshot that must NOT erase earlier snapshot)
+  // Users 4,5: not active in [12-09..12-15]
+  const mcpSpecs = [
+    { d7: true, recentDays: [9, 10, 11, 12, 13, 14, 15], turnsPerDay: 10, snap: { char_bucket: '6+', worldbook_bucket: '1+', preset_bucket: '1+', max_turns_bucket: '50+' } },
+    { d7: true, recentDays: [11, 12, 13, 14, 15], turnsPerDay: 10, snap: { char_bucket: '2-5', worldbook_bucket: '1+', preset_bucket: '0', max_turns_bucket: '10-49' } },
+    { d7: true, recentDays: [13, 14, 15], turnsPerDay: 10, snap: { char_bucket: '1', worldbook_bucket: '0', preset_bucket: '1+', max_turns_bucket: '1-9' } },
+    { d7: true, recentDays: [14, 15], turnsPerDay: 10, snap: { char_bucket: '1', worldbook_bucket: '0', preset_bucket: '0', max_turns_bucket: '1-9' }, trailingNullSnap: true },
+    { d7: false, recentDays: [], turnsPerDay: 0, snap: { char_bucket: '0', worldbook_bucket: '0', preset_bucket: '0', max_turns_bucket: '0' } },
+    { d7: false, recentDays: [], turnsPerDay: 0, snap: null },
+  ];
+  for (const spec of mcpSpecs) {
+    const id = crypto.randomUUID();
+    await f.ingest(zeroPayload(id, '2026-12-01', {
+      st_chat_turn: activeChat(3),
+      nora_mcp_assist: mcpAssist,
+      st_asset_snapshot: spec.snap,
+    }));
+    if (spec.d7) {
+      await f.ingest(zeroPayload(id, '2026-12-08', { st_chat_turn: activeChat(2) }));
+    }
+    for (const dayNum of spec.recentDays) {
+      const day = `2026-12-${String(dayNum).padStart(2, '0')}`;
+      await f.ingest(zeroPayload(id, day, {
+        st_chat_turn: activeChat(spec.turnsPerDay),
+        st_asset_snapshot: spec.trailingNullSnap && dayNum === 15 ? null : spec.snap,
+      }));
+    }
+  }
+
+  // Seed 6 pure ST users (never used MCP):
+  // 1 of 6 retains on D7; in recent 7-day window [2026-12-09..2026-12-15]:
+  // User 0: active 1 day (L1), 4 turns
+  // User 1: active 1 day (L1), 6 turns
+  // User 2: active 0 chat turns (only boot_opens on 2026-12-15 -> MUST NOT count in L-ness or weekly turns!)
+  for (let i = 0; i < 6; i++) {
+    const id = crypto.randomUUID();
+    await f.ingest(zeroPayload(id, '2026-12-01', { st_chat_turn: activeChat(2) }));
+    if (i === 0) await f.ingest(zeroPayload(id, '2026-12-08', { st_chat_turn: activeChat(1) }));
+    if (i === 0) await f.ingest(zeroPayload(id, '2026-12-15', { st_chat_turn: activeChat(4) }));
+    if (i === 1) await f.ingest(zeroPayload(id, '2026-12-14', { st_chat_turn: activeChat(6) }));
+    if (i === 2) await f.ingest(zeroPayload(id, '2026-12-15')); // chat_ok_count = 0
+  }
+
+  const res = await f.directStats('from=2026-12-01&to=2026-12-15', queryNow);
+  assert.equal(res.status, 200);
+  const data = await res.json();
+
+  // Stickiness L-ness in [2026-12-09, 2026-12-15]:
+  // 6 active users: L1=2 (ST u0, u1), L2=1 (MCP u3), L3=1 (MCP u2), L4=0, L5=1 (MCP u1), L6=0, L7=1 (MCP u0)
+  const lness = data.stickiness_lness;
+  assert.equal(lness.window_from, '2026-12-09');
+  assert.equal(lness.window_to, '2026-12-15');
+  assert.equal(lness.active_users_7d, 6);
+  assert.deepEqual(lness.distribution, { l1: 2, l2: 1, l3: 1, l4: 0, l5: 1, l6: 0, l7: 1 });
+  assert.equal(lness.l3_plus_count, 3);
+  assert.equal(lness.l3_plus_rate, 3 / 6);
+  assert.equal(lness.l5_plus_count, 2);
+  assert.equal(lness.l5_plus_rate, 2 / 6);
+
+  // Engagement depth:
+  // 5 installations with non-null snapshots in [12-01..12-15] (MCP u0..u4; u5 & ST users had null)
+  const depth = data.engagement_depth;
+  assert.equal(depth.asset_buckets.sampled_installations, 5);
+  assert.deepEqual(depth.asset_buckets.char_bucket, { '0': 1, '1': 2, '2-5': 1, '6+': 1 });
+  assert.deepEqual(depth.asset_buckets.worldbook_bucket, { '0': 3, '1+': 2 });
+  assert.deepEqual(depth.asset_buckets.preset_bucket, { '0': 3, '1+': 2 });
+  assert.deepEqual(depth.asset_buckets.max_turns_bucket, { '0': 1, '1-9': 2, '10-49': 1, '50+': 1 });
+  // Active weekly turns sorted: [4, 6, 20, 30, 50, 70] -> median = (20 + 30) / 2 = 25
+  assert.equal(depth.active_users_7d, 6);
+  assert.equal(depth.weekly_turns_median, 25);
+
+  // Nora attribution:
+  const attr = data.nora_attribution;
+  assert.equal(attr.with_mcp.d7_retention.eligible, 6);
+  assert.equal(attr.with_mcp.d7_retention.retained, 4);
+  assert.equal(attr.with_mcp.d7_retention.rate, 4 / 6);
+  assert.equal(attr.st_only.d7_retention.eligible, 6);
+  assert.equal(attr.st_only.d7_retention.retained, 1);
+  assert.equal(attr.st_only.d7_retention.rate, 1 / 6);
+  assert.ok(Math.abs(attr.d7_retention_ratio - 4) < 1e-9);
+  // MCP weekly turns: [20, 30, 50, 70] -> median = 40, mean = 42.5
+  assert.equal(attr.with_mcp.active_users_7d, 4);
+  assert.equal(attr.with_mcp.weekly_turns_median, 40);
+  assert.equal(attr.with_mcp.weekly_turns_mean, 42.5);
+  // Pure ST weekly turns: [4, 6] -> median = 5, mean = 5
+  assert.equal(attr.st_only.active_users_7d, 2);
+  assert.equal(attr.st_only.weekly_turns_median, 5);
+  assert.equal(attr.st_only.weekly_turns_mean, 5);
+  assert.equal(attr.weekly_turns_median_ratio, 8);
+  f.db.close();
+});
+
+test('guardrails_l2 computes overall + primary_device splits, chat errors/latency, card import failures/compressed photo share, MCP fail rate, and channel/version filters', async () => {
+  const f = setupWorker();
+  const day = '2026-12-10';
+  const queryNow = Date.parse('2026-12-15T12:00:00+08:00');
+
+  // Row 1: ios, beta, v2.7.0
+  await f.ingest(zeroPayload(crypto.randomUUID(), day, {
+    channel: 'beta',
+    version: 'v2.7.0',
+    st_boot: {
+      opens: 10, ready_count: 8, bounce_count: 2, sw_cached_count: 4,
+      ready_ms_p50: 1500, ready_ms_p95: 4000,
+      device_counts: { ios: 10, android: 0, desktop: 0, unknown: 0 },
+    },
+    st_card_import: {
+      web_ui_ok: 2, web_ui_fail: 3, nora_mcp_ok: 1, nora_mcp_fail: 0,
+      err_compressed_photo: 2, err_invalid_format: 1, err_other: 0,
+    },
+    st_chat_turn: {
+      total: 20, ok_count: 15, err_4xx: 1, err_5xx: 2, aborted_count: 2,
+      stream_count: 18, non_stream_count: 2,
+      dur_lt10s: 5, dur_s10_30: 5, dur_s30_60: 3, dur_s60_120: 1, dur_gt120s: 1,
+      ttfb_p50_ms: 900, ttfb_p95_ms: 2400,
+    },
+    nora_mcp_assist: {
+      card_search_ok: 4, card_search_fail: 1,
+      card_import_ok: 2, card_import_fail: 1,
+      ext_install_ok: 1, ext_install_fail: 0,
+      chat_companion_ok: 1,
+      config_help_ok: 0, config_help_fail: 0,
+    },
+  }));
+
+  // Row 2: android, beta, v2.7.0
+  await f.ingest(zeroPayload(crypto.randomUUID(), day, {
+    channel: 'beta',
+    version: 'v2.7.0',
+    st_boot: {
+      opens: 10, ready_count: 9, bounce_count: 1, sw_cached_count: 6,
+      ready_ms_p50: 1100, ready_ms_p95: 2600,
+      device_counts: { ios: 0, android: 10, desktop: 0, unknown: 0 },
+    },
+    st_card_import: {
+      web_ui_ok: 3, web_ui_fail: 1, nora_mcp_ok: 2, nora_mcp_fail: 1,
+      err_compressed_photo: 1, err_invalid_format: 0, err_other: 1,
+    },
+    st_chat_turn: {
+      total: 30, ok_count: 27, err_4xx: 1, err_5xx: 1, aborted_count: 1,
+      stream_count: 25, non_stream_count: 5,
+      dur_lt10s: 15, dur_s10_30: 8, dur_s30_60: 2, dur_s60_120: 1, dur_gt120s: 1,
+      ttfb_p50_ms: 700, ttfb_p95_ms: 1800,
+    },
+    nora_mcp_assist: {
+      card_search_ok: 5, card_search_fail: 0,
+      card_import_ok: 2, card_import_fail: 1,
+      ext_install_ok: 0, ext_install_fail: 1,
+      chat_companion_ok: 0,
+      config_help_ok: 1, config_help_fail: 0,
+    },
+  }));
+
+  // Row 3: desktop, stable, v2.7.1
+  await f.ingest(zeroPayload(crypto.randomUUID(), day, {
+    channel: 'stable',
+    version: 'v2.7.1',
+    st_boot: {
+      opens: 20, ready_count: 19, bounce_count: 1, sw_cached_count: 15,
+      ready_ms_p50: 600, ready_ms_p95: 1200,
+      device_counts: { ios: 0, android: 0, desktop: 20, unknown: 0 },
+    },
+    st_chat_turn: {
+      total: 50, ok_count: 48, err_4xx: 0, err_5xx: 1, aborted_count: 1,
+      stream_count: 50, non_stream_count: 0,
+      dur_lt10s: 40, dur_s10_30: 8, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0,
+      ttfb_p50_ms: 400, ttfb_p95_ms: 900,
+    },
+  }));
+
+  // All channels
+  const all = await (await f.directStats(`from=${day}&to=${day}&channel=all`, queryNow)).json();
+  const g = all.guardrails_l2;
+
+  // Boot overall: opens=40, ready=36, bounce=4 -> bounce_rate=0.1
+  // ready_ms_p50 samples [600, 1100, 1500] -> median 1100; ready_ms_p95 samples [1200, 2600, 4000] -> p95 = 4000
+  assert.equal(g.boot.overall.opens, 40);
+  assert.equal(g.boot.overall.bounce_count, 4);
+  assert.equal(g.boot.overall.bounce_rate, 0.1);
+  assert.equal(g.boot.overall.ready_ms_p50, 1100);
+  assert.equal(g.boot.overall.ready_ms_p95, 4000);
+
+  // Boot by_device
+  assert.equal(g.boot.by_device.ios.bounce_rate, 0.2);
+  assert.equal(g.boot.by_device.ios.ready_ms_p50, 1500);
+  assert.equal(g.boot.by_device.ios.ready_ms_p95, 4000);
+  assert.equal(g.boot.by_device.android.bounce_rate, 0.1);
+  assert.equal(g.boot.by_device.android.ready_ms_p50, 1100);
+  assert.equal(g.boot.by_device.desktop.bounce_rate, 0.05);
+  assert.equal(g.boot.by_device.desktop.ready_ms_p50, 600);
+  assert.equal(g.boot.by_device.unknown.opens, 0);
+  assert.equal(g.boot.by_device.unknown.bounce_rate, null);
+  assert.equal(g.boot.by_device.unknown.ready_ms_p50, null);
+
+  // Chat generation: total=100, ok=90, 4xx=2, 5xx=4, aborted=4, dur_gt120s=2
+  assert.equal(g.chat_generation.total, 100);
+  assert.equal(g.chat_generation.err_4xx_rate, 0.02);
+  assert.equal(g.chat_generation.err_5xx_rate, 0.04);
+  assert.equal(g.chat_generation.aborted_rate, 0.04);
+  assert.equal(g.chat_generation.dur_gt120s_rate, 0.02);
+  assert.equal(g.chat_generation.ttfb_p50_ms, 700);
+  assert.equal(g.chat_generation.ttfb_p95_ms, 2400);
+
+  // Card import: web_ui 5 ok / 4 fail, nora_mcp 3 ok / 1 fail -> total 8 ok, 5 fail (13 attempts)
+  // errors: compressed_photo=3, invalid_format=1, other=1 -> total=5 -> compressed_photo_share = 3/5 = 0.6
+  assert.equal(g.card_import.total_attempts, 13);
+  assert.equal(g.card_import.total_fail, 5);
+  assert.equal(g.card_import.fail_rate, 5 / 13);
+  assert.equal(g.card_import.err_compressed_photo, 3);
+  assert.equal(g.card_import.compressed_photo_share, 0.6);
+
+  // MCP assist: total_ok = 4+2+1+1 + 5+2+1 = 16, total_fail = 1+1 + 1+1 = 4 -> total=20, fail_rate=0.2
+  assert.equal(g.mcp_assist.total_ok, 16);
+  assert.equal(g.mcp_assist.total_fail, 4);
+  assert.equal(g.mcp_assist.fail_rate, 0.2);
+  assert.equal(g.mcp_assist.by_tool.card_import.fail_rate, 2 / 6);
+
+  // Channel & version filters
+  const stable = await (await f.directStats(`from=${day}&to=${day}&channel=stable`, queryNow)).json();
+  assert.equal(stable.filters.channel, 'stable');
+  assert.equal(stable.guardrails_l2.boot.overall.opens, 20);
+  assert.equal(stable.guardrails_l2.boot.by_device.ios.opens, 0);
+  assert.equal(stable.guardrails_l2.chat_generation.total, 50);
+
+  const byVer = await (await f.directStats(`from=${day}&to=${day}&version=v2.7.0`, queryNow)).json();
+  assert.equal(byVer.filters.version, 'v2.7.0');
+  assert.equal(byVer.guardrails_l2.boot.overall.opens, 20);
+  assert.equal(byVer.guardrails_l2.boot.by_device.desktop.opens, 0);
+  assert.equal(byVer.guardrails_l2.chat_generation.total, 50);
+  f.db.close();
+});
+
+test('empty database returns well-formed zero/null stats without errors or NaN', async () => {
+  const f = setupWorker();
+  const res = await f.directStats('from=2026-12-01&to=2026-12-15', Date.parse('2026-12-15T12:00:00+08:00'));
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.activation_funnel.cohort_size, 0);
+  assert.equal(data.activation_funnel.counts.opened, 0);
+  assert.equal(data.retention_cohort.d1.rate, null);
+  assert.equal(data.retention_cohort.d7.rate, null);
+  assert.equal(data.retention_cohort.aha_causality.d7_retention_ratio, null);
+  assert.equal(data.stickiness_lness.active_users_7d, 0);
+  assert.equal(data.stickiness_lness.l3_plus_rate, null);
+  assert.equal(data.engagement_depth.weekly_turns_median, null);
+  assert.equal(data.nora_attribution.with_mcp.d7_retention.rate, null);
+  assert.equal(data.nora_attribution.with_mcp.weekly_turns_median, null);
+  assert.equal(data.guardrails_l2.boot.overall.bounce_rate, null);
+  assert.equal(data.guardrails_l2.chat_generation.err_5xx_rate, null);
+  assert.equal(data.guardrails_l2.card_import.fail_rate, null);
+  assert.equal(data.guardrails_l2.mcp_assist.fail_rate, null);
+  assert.equal(JSON.stringify(data).includes('NaN'), false);
+  f.db.close();
+});
+
 
