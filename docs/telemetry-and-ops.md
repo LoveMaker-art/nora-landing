@@ -26,8 +26,9 @@
 - **幂等单调写入**：D1 按 `(install_hash, day)` 做单调 `MAX` UPSERT，乱序重传不会回退计数或覆盖元数据，并在重传时允许回填原本为 `null` 的分位数或资产分桶。
 - **服务端紧急暂停开关**：设置环境变量 `TAVERN_TELEMETRY_PAUSED=true`（或 `1`）后，`POST /api/tavern/events` 直接静默拒绝落库，无需客户端发版。
 
-### 2.2 D1 数据库表结构（`migrations/0009_tavern_telemetry.sql`）
+### 2.2 D1 数据库表结构（`migrations/0009_tavern_telemetry.sql` & `0010_tavern_internal_installs.sql`）
 - **`tavern_installations`**：主键 `install_hash`，记录每个实例的 `first_seen_day` / `last_seen_day`、`first_channel` / `last_channel`（`beta` / `stable`）、`first_version` / `last_version`、`last_st_version` 与 `platform`（`clawnest` / `local` / `unknown`）。
+- **`tavern_internal_installs`**：主键 `install_hash`，记录创作者/内部测试机的哈希与 `marked_at` 时间戳（支持已销毁历史机回溯剔除与新克隆机前置预登记，不影响原表的 `channel` / `version` 字段）。
 - **`tavern_daily_rollups`**：复合主键 `(install_hash, day)`，记录 6 组聚合指标：
   1. `boot_*`（打开次数、就绪、跳出、SW 缓存命中、P50/P95 就绪耗时、设备计数与推导 `primary_device`）；
   2. `api_setup_*`（尝试/成功/失败）；

@@ -10,7 +10,7 @@
 | `skills/`、`scripts/build-skills.mjs` | 公开技能库二级页与技能包校验构建（安装边界见 [skills/INSTALL.md](skills/INSTALL.md)） |
 | `server/worker.mjs` | Cloudflare Worker 路由总入口（`/api/*` 优先走 Worker，其余走 `dist/` 静态资源） |
 | `server/tavern.mjs`、`server/tavern-stats.mjs`、`server/tavern-contract.json` | Nora Tavern 3.0 匿名留存遥测收端与统计引擎（详见 [遥测与运维手册](docs/telemetry-and-ops.md)） |
-| `migrations/` | Cloudflare D1 数据库迁移（含 `0009_tavern_telemetry.sql`） |
+| `migrations/` | Cloudflare D1 数据库迁移（含 `0009_tavern_telemetry.sql`、`0010_tavern_internal_installs.sql`） |
 | `docs/telemetry-and-ops.md` | **唯一运维与遥测手册**：ST 留存遥测接口、D1 表结构、统计口径、官网云端分享码切换与发布步骤 |
 | `docs/analytics-api.md`、[docs/downloads.md](docs/downloads.md) | 官网自有访问统计接口（`/api/events`、`/api/stats`）与历史安装包下载解析（`/api/download/:platform`） |
 | `docs/archive/` | 已退役旧桌面启动器与早期专项发布记录（历史只读归档） |
