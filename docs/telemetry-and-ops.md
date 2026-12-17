@@ -39,11 +39,11 @@
 - **必填参数**：`from=YYYY-MM-DD&to=YYYY-MM-DD`（闭区间，`Asia/Shanghai`，最大跨度 93 天）。
 - **可选过滤**：`channel=all|beta|stable`、`version=<release-version>`。
 - **核心输出区块与口径**：
-  - `activation_funnel`：`opened → boot_ready → api_setup → card_ready → aha_3turns_48h`（按每个安装首次出现后 0..28 天固定窗口计算，不随查询终点 `to` 漂移）；
+  - `activation_funnel`：主路径单调漏斗 `opened → boot_ready → card_ready → first_chat → aha_3turns_48h`（按每个安装首次出现后 0..28 天固定窗口计算，不随查询终点 `to` 漂移；适配 3.0 云端预接默认 API，`card_ready` 不以手配 Key 为前置，`counts.api_setup` 与 `milestones` 独立如实反映自配 Key、任意入口就绪角色卡及纯 ClawChat MCP 未开网页用户）；
   - `retention_cohort`：严格要求 **`chat_ok_count >= 1`** 才算有效活跃留存，按 `D1 / D7 / D14 / D28` 计算，合格样本数 `< 5` 时 `rate` 返回 `null` 防小样本误导，并附 `aha_causality` 归因比；
   - `stickiness_lness` & `engagement_depth`：近 7 天 `L1..L7` 粘性、周中位/均值对话轮次与资产分桶；
   - `nora_attribution`：对比「使用 Nora MCP 协助」与「纯 ST 使用」两组的 D7 留存与周中位轮次；
-  - `guardrails_l2`：按整体与 `primary_device` 拆分的启动耗时、聊天错误率、导卡失败与压缩图占比、MCP 失败率。
+  - `guardrails_l2`：按整体与 `primary_device` 拆分的启动就绪率（`ready_rate`）、未完成加载数（`unfinished_count`，兼容不触发 `pagehide` 的移动端 WebView）、跳出率与启动耗时、聊天错误率、导卡失败与压缩图占比、MCP 失败率。
 
 ---
 
