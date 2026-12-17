@@ -9,7 +9,8 @@
 | 方法与路径 | 鉴权 | 职责与实现文件 |
 | --- | --- | --- |
 | `POST /api/tavern/events` | 公开写入（`LAUNCHER_RATE_LIMITER`，`tavern:<ip>` 60 req/min） | 接收原版 ST 匿名每日聚合遥测（`server/tavern.mjs`） |
-| `GET /api/tavern/stats` | `Authorization: Bearer <STATS_READ_KEY>` + 聚合缓存 | 查询激活漏斗、留存队列、粘性与 L2 护栏（`server/tavern-stats.mjs`） |
+| `POST /api/tavern/admin/internal-installs` | `Authorization: Bearer <STATS_READ_KEY>` | 幂等批量登记内部测试机（接收 `{ install_ids?, install_hashes? }`，写入 `tavern_internal_installs` 并刷新聚合缓存版本） |
+| `GET /api/tavern/stats` | `Authorization: Bearer <STATS_READ_KEY>` + 聚合缓存 | 查询激活漏斗、留存队列、粘性与 L2 护栏（默认排除内部测试机，`?include_internal=1\|only` 可联查或单查测试机，`server/tavern-stats.mjs`） |
 | `POST /api/events` / `GET /api/stats` | 公开 CORS 写入 / Bearer 读 | 官网页面访问与点击统计（见 [analytics-api.md](analytics-api.md)） |
 | `GET /api/download/:platform` | 公开读（15 分钟定时刷新源） | 历史安装包下载解析（见 [downloads.md](downloads.md)） |
 | `/api/launcher/*` | 历史兼容路由 | 早期独立桌面启动器遥测与日志（相关文档见 `docs/archive/`） |
@@ -37,7 +38,7 @@
 
 ### 2.3 统计查询接口（`GET /api/tavern/stats`，`server/tavern-stats.mjs`）
 - **必填参数**：`from=YYYY-MM-DD&to=YYYY-MM-DD`（闭区间，`Asia/Shanghai`，最大跨度 93 天）。
-- **可选过滤**：`channel=all|beta|stable`、`version=<release-version>`。
+- **可选过滤**：`channel=all|beta|stable`、`version=<release-version>`、`include_internal=0|1|only`（默认 `0` 排除 `tavern_internal_installs` 中的内部测试机；`1` 返回全量；`only` 仅查内部测试机并绕过 30 分钟缓存）。
 - **核心输出区块与口径**：
   - `activation_funnel`：主路径单调漏斗 `opened → boot_ready → card_ready → first_chat → aha_3turns_48h`（按每个安装首次出现后 0..28 天固定窗口计算，不随查询终点 `to` 漂移；适配 3.0 云端预接默认 API，`card_ready` 不以手配 Key 为前置，`counts.api_setup` 与 `milestones` 独立如实反映自配 Key、任意入口就绪角色卡及纯 ClawChat MCP 未开网页用户）；
   - `retention_cohort`：严格要求 **`chat_ok_count >= 1`** 才算有效活跃留存，按 `D1 / D7 / D14 / D28` 计算，合格样本数 `< 5` 时 `rate` 返回 `null` 防小样本误导，并附 `aha_causality` 归因比；
