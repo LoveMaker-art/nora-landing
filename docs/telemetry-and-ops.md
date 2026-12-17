@@ -65,4 +65,4 @@
 3. **上线（需明确授权）**：
    - 如新增了 `migrations/*.sql`，先执行远端 D1 迁移：`npx wrangler d1 migrations apply DB --remote`；
    - 发布 Worker 与静态资源：`npm run deploy`；
-   - 切完分享码或新版本后，确认不触发任何测试机使用公开分享链接克隆，且内部 QA 容器已关闭客户端遥测防污染留存指标。
+   - 切完分享码或新版本后，确认运营看板 `collect.py` 已同步创作者名下 `CLAWNEST_INSTANCE_ID` 进 `tavern_internal_installs`（自动剔除内部测试机，无需在测试机内手动关闭客户端遥测）。
