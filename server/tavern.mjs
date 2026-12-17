@@ -5,6 +5,9 @@ const TZ_OFFSET = 8 * 3600000;
 const enc = new TextEncoder();
 
 const UUID_RE = new RegExp(contract.patterns.install_id, 'i');
+const INSTALL_HASH_RE = /^[0-9a-f]{64}$/i;
+const MAX_ADMIN_BODY_BYTES = 65536;
+const MAX_INTERNAL_MARK_ITEMS = 2000;
 const DAY_RE = new RegExp(contract.patterns.day);
 const VERSION_RE = new RegExp(contract.patterns.version);
 const ST_VERSION_RE = new RegExp(contract.patterns.st_version);
@@ -150,7 +153,7 @@ async function defaultHash(id, secret) {
   return Array.from(new Uint8Array(bytes), v => v.toString(16).padStart(2, '0')).join('');
 }
 
-async function readBody(request) {
+async function readBody(request, maxBytes = MAX_BYTES) {
   if (!request.body) throw Error('body');
   const reader = request.body.getReader();
   const chunks = [];
@@ -160,7 +163,7 @@ async function readBody(request) {
       const next = await reader.read();
       if (next.done) break;
       length += next.value.length;
-      if (length > MAX_BYTES) {
+      if (length > maxBytes) {
         await reader.cancel();
         throw Error('size');
       }
@@ -458,4 +461,81 @@ export async function collectTavern(request, env, hash = defaultHash, now = Date
   }
 
   return json({ accepted: true }, 202);
+}
+
+export async function markInternalInstalls(request, env, hash = defaultHash, now = Date.now()) {
+  if (!env.DB || !env.VISITOR_HASH_SECRET) {
+    return json({ error: 'not_configured' }, 503);
+  }
+
+  let data;
+  try {
+    data = await readBody(request, MAX_ADMIN_BODY_BYTES);
+  } catch (err) {
+    return json(
+      { error: err.message === 'size' ? 'payload_too_large' : 'invalid_body' },
+      err.message === 'size' ? 413 : 400,
+    );
+  }
+
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return json({ error: 'invalid_payload' }, 400);
+  }
+  for (const key of Object.keys(data)) {
+    if (key !== 'install_ids' && key !== 'install_hashes') {
+      return json({ error: 'invalid_payload' }, 400);
+    }
+  }
+
+  const rawIds = data.install_ids === undefined ? [] : data.install_ids;
+  const rawHashes = data.install_hashes === undefined ? [] : data.install_hashes;
+  if (!Array.isArray(rawIds) || !Array.isArray(rawHashes)) {
+    return json({ error: 'invalid_payload' }, 400);
+  }
+  if (rawIds.length + rawHashes.length > MAX_INTERNAL_MARK_ITEMS) {
+    return json({ error: 'invalid_payload', message: 'Too many items (max 2000).' }, 400);
+  }
+
+  const targetHashes = new Set();
+  for (const id of rawIds) {
+    if (typeof id !== 'string' || !UUID_RE.test(id)) {
+      return json({ error: 'invalid_payload' }, 400);
+    }
+    targetHashes.add(await hash(`tavern:${id.toLowerCase()}`, env.VISITOR_HASH_SECRET));
+  }
+  for (const h of rawHashes) {
+    if (typeof h !== 'string' || !INSTALL_HASH_RE.test(h)) {
+      return json({ error: 'invalid_payload' }, 400);
+    }
+    targetHashes.add(h.toLowerCase());
+  }
+
+  const beforeRes = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM tavern_internal_installs').all();
+  const beforeCount = Number(beforeRes.results?.[0]?.cnt || 0);
+
+  const uniqueHashes = [...targetHashes];
+  const CHUNK_SIZE = 100;
+  for (let i = 0; i < uniqueHashes.length; i += CHUNK_SIZE) {
+    const slice = uniqueHashes.slice(i, i + CHUNK_SIZE);
+    const stmts = slice.map(h =>
+      env.DB.prepare(
+        'INSERT OR IGNORE INTO tavern_internal_installs (install_hash, marked_at) VALUES (?, ?)',
+      ).bind(h, now),
+    );
+    if (typeof env.DB.batch === 'function') {
+      await env.DB.batch(stmts);
+    } else {
+      for (const s of stmts) await s.run();
+    }
+  }
+
+  const afterRes = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM tavern_internal_installs').all();
+  const afterCount = Number(afterRes.results?.[0]?.cnt || 0);
+
+  return json({
+    ok: true,
+    marked_count: uniqueHashes.length,
+    newly_marked_count: Math.max(0, afterCount - beforeCount),
+    total_internal_count: afterCount,
+  });
 }

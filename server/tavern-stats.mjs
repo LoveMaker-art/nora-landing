@@ -96,12 +96,24 @@ function parseQuery(url) {
   if (version !== null && version !== '' && !VERSION_RE.test(version)) {
     return { ok: false, error: 'invalid_filter', message: 'Invalid version filter.' };
   }
+  const rawInternal = params.get('include_internal');
+  let includeInternal = false;
+  if (rawInternal === null || rawInternal === '' || rawInternal === '0' || rawInternal === 'false') {
+    includeInternal = false;
+  } else if (rawInternal === '1' || rawInternal === 'true') {
+    includeInternal = true;
+  } else if (rawInternal === 'only') {
+    includeInternal = 'only';
+  } else {
+    return { ok: false, error: 'invalid_filter', message: 'include_internal must be 0, 1, or only.' };
+  }
   return {
     ok: true,
     from,
     to,
     channel,
     version: version || null,
+    includeInternal,
   };
 }
 
@@ -570,7 +582,7 @@ export async function tavernStats(request, env, now = Date.now()) {
     return json({ error: parsed.error, message: parsed.message }, 400);
   }
 
-  const { from, to, channel, version } = parsed;
+  const { from, to, channel, version, includeInternal } = parsed;
   const todayMs = shanghaiDateMs(shanghaiDate(now));
   const window7From = addDays(to, -6);
   const cohortRollupEnd = addDays(to, 28);
@@ -585,6 +597,11 @@ export async function tavernStats(request, env, now = Date.now()) {
     instFilters.push('first_version = ?');
     instBindings.push(version);
   }
+  if (includeInternal === false) {
+    instFilters.push('install_hash NOT IN (SELECT install_hash FROM tavern_internal_installs)');
+  } else if (includeInternal === 'only') {
+    instFilters.push('install_hash IN (SELECT install_hash FROM tavern_internal_installs)');
+  }
   const instWhere = instFilters.length ? ` AND ${instFilters.join(' AND ')}` : '';
   const instAliasWhere = instFilters.length ? ` AND ${instFilters.map(f => `i.${f}`).join(' AND ')}` : '';
 
@@ -597,6 +614,11 @@ export async function tavernStats(request, env, now = Date.now()) {
   if (version) {
     rollupFilters.push('version = ?');
     rollupFilterBindings.push(version);
+  }
+  if (includeInternal === false) {
+    rollupFilters.push('install_hash NOT IN (SELECT install_hash FROM tavern_internal_installs)');
+  } else if (includeInternal === 'only') {
+    rollupFilters.push('install_hash IN (SELECT install_hash FROM tavern_internal_installs)');
   }
   const rollupWhere = rollupFilters.length ? ` AND ${rollupFilters.join(' AND ')}` : '';
   const rollupAliasWhere = rollupFilters.length ? ` AND ${rollupFilters.map(f => `r.${f}`).join(' AND ')}` : '';
@@ -702,6 +724,7 @@ export async function tavernStats(request, env, now = Date.now()) {
     filters: {
       channel,
       version,
+      include_internal: includeInternal,
     },
     generated_at: new Date(now).toISOString(),
     activation_funnel: cohort.activation_funnel,

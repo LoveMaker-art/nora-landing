@@ -24,6 +24,7 @@ function shanghaiDay(ms) {
 function setup() {
   const db = new DatabaseSync(':memory:');
   db.exec(readFileSync(new URL('../migrations/0009_tavern_telemetry.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('../migrations/0010_tavern_internal_installs.sql', import.meta.url), 'utf8'));
   const statement = (sql, args = []) => ({
     bind(...values) {
       return statement(sql, values);
@@ -1406,6 +1407,149 @@ test('guardrails_l2 boot reports ready_rate and unfinished_count when mobile Web
   const android = data.guardrails_l2.boot.by_device.android;
   assert.equal(android.unfinished_count, 0);
   assert.equal(android.ready_rate, null);
+  f.db.close();
+});
+
+test('POST /api/tavern/admin/internal-installs marks install_ids/install_hashes idempotently and GET /api/tavern/stats excludes them unless include_internal=1|only', async () => {
+  const f = setupWorker();
+  const day = '2026-12-17';
+  const queryNow = Date.parse('2026-12-17T16:00:00+08:00');
+
+  const prodId = crypto.randomUUID();
+  const internalByUuid = '28799f77-86a3-4820-9b34-2e97043d6b09';
+  const internalByHashId = crypto.randomUUID();
+  const internalHash = await hmacSha256Hex(`tavern:${internalByHashId.toLowerCase()}`, f.env.VISITOR_HASH_SECRET);
+  const futureDestroyedId = '710c2155-82bc-4a47-8d6a-075d2444a391';
+
+  await f.ingest(zeroPayload(prodId, day, {
+    st_chat_turn: {
+      total: 4, ok_count: 4, err_4xx: 0, err_5xx: 0, aborted_count: 0,
+      stream_count: 4, non_stream_count: 0,
+      dur_lt10s: 4, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0,
+      ttfb_p50_ms: 500, ttfb_p95_ms: 600,
+    },
+    st_asset_snapshot: { char_bucket: '1', worldbook_bucket: '0', preset_bucket: '0', max_turns_bucket: '1-9' },
+  }));
+  await f.ingest(zeroPayload(internalByUuid, day, {
+    st_chat_turn: {
+      total: 3, ok_count: 3, err_4xx: 0, err_5xx: 0, aborted_count: 0,
+      stream_count: 3, non_stream_count: 0,
+      dur_lt10s: 3, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0,
+      ttfb_p50_ms: 400, ttfb_p95_ms: 450,
+    },
+    st_asset_snapshot: { char_bucket: '2-5', worldbook_bucket: '0', preset_bucket: '0', max_turns_bucket: '1-9' },
+  }));
+  await f.ingest(zeroPayload(internalByHashId, day, {
+    st_chat_turn: {
+      total: 2, ok_count: 2, err_4xx: 0, err_5xx: 0, aborted_count: 0,
+      stream_count: 2, non_stream_count: 0,
+      dur_lt10s: 2, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0,
+      ttfb_p50_ms: 300, ttfb_p95_ms: 350,
+    },
+  }));
+
+  // 1) Auth enforced on POST /api/tavern/admin/internal-installs
+  const unauth = await worker.fetch(
+    new Request('https://noratavern.com/api/tavern/admin/internal-installs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ install_ids: [internalByUuid] }),
+    }),
+    f.env,
+  );
+  assert.equal(unauth.status, 401);
+
+  // 2) Rejects invalid UUIDs, invalid hashes, or unknown fields
+  for (const badBody of [
+    { install_ids: ['not-a-uuid'] },
+    { install_hashes: ['abc123'] },
+    { install_ids: [internalByUuid], unknown: true },
+  ]) {
+    const badRes = await worker.fetch(
+      new Request('https://noratavern.com/api/tavern/admin/internal-installs', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer tavern-read-secret',
+        },
+        body: JSON.stringify(badBody),
+      }),
+      f.env,
+    );
+    assert.equal(badRes.status, 400);
+  }
+
+  // 3) Batch mark existing (by UUID + by raw hash) AND pre-mark a future/not-yet-flushed instance
+  const mark1 = await worker.fetch(
+    new Request('https://noratavern.com/api/tavern/admin/internal-installs', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tavern-read-secret',
+      },
+      body: JSON.stringify({
+        install_ids: [internalByUuid.toUpperCase(), futureDestroyedId],
+        install_hashes: [internalHash.toUpperCase()],
+      }),
+    }),
+    f.env,
+  );
+  assert.equal(mark1.status, 200);
+  const mark1Json = await mark1.json();
+  assert.equal(mark1Json.ok, true);
+  assert.equal(mark1Json.marked_count, 3);
+  assert.equal(mark1Json.newly_marked_count, 3);
+  assert.equal(mark1Json.total_internal_count, 3);
+
+  // Idempotent re-mark returns marked_count=3, newly_marked_count=0
+  const mark2 = await worker.fetch(
+    new Request('https://noratavern.com/api/tavern/admin/internal-installs', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tavern-read-secret',
+      },
+      body: JSON.stringify({
+        install_ids: [internalByUuid, futureDestroyedId],
+        install_hashes: [internalHash],
+      }),
+    }),
+    f.env,
+  );
+  assert.equal(mark2.status, 200);
+  const mark2Json = await mark2.json();
+  assert.equal(mark2Json.marked_count, 3);
+  assert.equal(mark2Json.newly_marked_count, 0);
+  assert.equal(mark2Json.total_internal_count, 3);
+
+  // Pre-marked instance arrives AFTER marking -> excluded immediately!
+  await f.ingest(zeroPayload(futureDestroyedId, day, {
+    st_chat_turn: {
+      total: 1, ok_count: 1, err_4xx: 0, err_5xx: 0, aborted_count: 0,
+      stream_count: 1, non_stream_count: 0,
+      dur_lt10s: 1, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0,
+      ttfb_p50_ms: 250, ttfb_p95_ms: 250,
+    },
+  }));
+
+  // 4) Default GET /api/tavern/stats excludes all 3 internal machines -> only prodId remains
+  const defaultStats = await (await f.directStats(`from=${day}&to=${day}`, queryNow)).json();
+  assert.equal(defaultStats.activation_funnel.cohort_size, 1);
+  assert.equal(defaultStats.guardrails_l2.chat_generation.ok_count, 4);
+  assert.equal(defaultStats.engagement_depth.active_users_7d, 1);
+
+  // 5) include_internal=1 includes all 4 installations (prod + 3 internal)
+  const allStats = await (await f.directStats(`from=${day}&to=${day}&include_internal=1`, queryNow)).json();
+  assert.equal(allStats.activation_funnel.cohort_size, 4);
+  assert.equal(allStats.guardrails_l2.chat_generation.ok_count, 10);
+
+  // 6) include_internal=only returns ONLY the 3 marked internal test machines
+  const onlyInternalStats = await (await f.directStats(`from=${day}&to=${day}&include_internal=only`, queryNow)).json();
+  assert.equal(onlyInternalStats.activation_funnel.cohort_size, 3);
+  assert.equal(onlyInternalStats.guardrails_l2.chat_generation.ok_count, 6);
+
+  // Invalid include_internal -> 400
+  assert.equal((await f.getStats(`from=${day}&to=${day}&include_internal=bogus`)).status, 400);
   f.db.close();
 });
 
