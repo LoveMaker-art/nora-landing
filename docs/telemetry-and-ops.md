@@ -1,0 +1,67 @@
+# 留存遥测与官网运维手册
+
+本页是 `nora-landing` 负责的 **Nora Tavern 3.0 匿名留存遥测服务端（`tavern-telemetry/1`）** 与 **官网灰度投放运维** 的唯一权威手册。
+
+---
+
+## 1. Worker API 路由总览（`server/worker.mjs`）
+
+| 方法与路径 | 鉴权 | 职责与实现文件 |
+| --- | --- | --- |
+| `POST /api/tavern/events` | 公开写入（`LAUNCHER_RATE_LIMITER`，`tavern:<ip>` 60 req/min） | 接收原版 ST 匿名每日聚合遥测（`server/tavern.mjs`） |
+| `GET /api/tavern/stats` | `Authorization: Bearer <STATS_READ_KEY>` + 聚合缓存 | 查询激活漏斗、留存队列、粘性与 L2 护栏（`server/tavern-stats.mjs`） |
+| `POST /api/events` / `GET /api/stats` | 公开 CORS 写入 / Bearer 读 | 官网页面访问与点击统计（见 [analytics-api.md](analytics-api.md)） |
+| `GET /api/download/:platform` | 公开读（15 分钟定时刷新源） | 历史安装包下载解析（见 [downloads.md](downloads.md)） |
+| `/api/launcher/*` | 历史兼容路由 | 早期独立桌面启动器遥测与日志（相关文档见 `docs/archive/`） |
+
+---
+
+## 2. ST 留存遥测收端契约（`tavern-telemetry/1`）
+
+### 2.1 隐私与强校验边界（`server/tavern-contract.json` & `server/tavern.mjs`）
+- **零正文、零身份原值**：递归严格校验 JSON 键集合，**出现任何未声明字段直接 400 拒收**；请求体硬限 `8192` 字节（超限返 `413`），校验有效 UTF-8。
+- **安装 ID 不可逆哈希**：`install_id`（UUID v4）先归一化小写，再经 `HMAC-SHA256("tavern:" + install_id, VISITOR_HASH_SECRET)` 生成 `install_hash` 落库，**绝不持久化原始 UUID 或 IP**。
+- **时间窗口（`Asia/Shanghai`）**：`day` 限过去 14 天至未来 1 天，`sent_at` 限过去 14 天至未来 5 分钟。
+- **幂等单调写入**：D1 按 `(install_hash, day)` 做单调 `MAX` UPSERT，乱序重传不会回退计数或覆盖元数据，并在重传时允许回填原本为 `null` 的分位数或资产分桶。
+- **服务端紧急暂停开关**：设置环境变量 `TAVERN_TELEMETRY_PAUSED=true`（或 `1`）后，`POST /api/tavern/events` 直接静默拒绝落库，无需客户端发版。
+
+### 2.2 D1 数据库表结构（`migrations/0009_tavern_telemetry.sql`）
+- **`tavern_installations`**：主键 `install_hash`，记录每个实例的 `first_seen_day` / `last_seen_day`、`first_channel` / `last_channel`（`beta` / `stable`）、`first_version` / `last_version`、`last_st_version` 与 `platform`（`clawnest` / `local` / `unknown`）。
+- **`tavern_daily_rollups`**：复合主键 `(install_hash, day)`，记录 6 组聚合指标：
+  1. `boot_*`（打开次数、就绪、跳出、SW 缓存命中、P50/P95 就绪耗时、设备计数与推导 `primary_device`）；
+  2. `api_setup_*`（尝试/成功/失败）；
+  3. `card_import_*`（网页导入、Nora MCP 导入与错误分类：压缩图片/非法格式/其他）；
+  4. `chat_*`（总数、成功、4xx/5xx、中止、流式/非流式、5 档耗时分布与 TTFB P50/P95）；
+  5. `asset_*_bucket`（角色卡/世界书/预设/最大轮数粗粒度分桶）；
+  6. `mcp_*`（找卡、导卡、装扩展、陪聊、配 API 的成败计数）。
+
+### 2.3 统计查询接口（`GET /api/tavern/stats`，`server/tavern-stats.mjs`）
+- **必填参数**：`from=YYYY-MM-DD&to=YYYY-MM-DD`（闭区间，`Asia/Shanghai`，最大跨度 93 天）。
+- **可选过滤**：`channel=all|beta|stable`、`version=<release-version>`。
+- **核心输出区块与口径**：
+  - `activation_funnel`：`opened → boot_ready → api_setup → card_ready → aha_3turns_48h`（按每个安装首次出现后 0..28 天固定窗口计算，不随查询终点 `to` 漂移）；
+  - `retention_cohort`：严格要求 **`chat_ok_count >= 1`** 才算有效活跃留存，按 `D1 / D7 / D14 / D28` 计算，合格样本数 `< 5` 时 `rate` 返回 `null` 防小样本误导，并附 `aha_causality` 归因比；
+  - `stickiness_lness` & `engagement_depth`：近 7 天 `L1..L7` 粘性、周中位/均值对话轮次与资产分桶；
+  - `nora_attribution`：对比「使用 Nora MCP 协助」与「纯 ST 使用」两组的 D7 留存与周中位轮次；
+  - `guardrails_l2`：按整体与 `primary_device` 拆分的启动耗时、聊天错误率、导卡失败与压缩图占比、MCP 失败率。
+
+---
+
+## 3. 官网灰度克隆分享码与入口运维
+
+官网当前以 **ClawChat 云端添加** 为唯一主安装路径（见 `index.html` 与 `cloud.js`）：
+
+1. **切换最新云端分享码（例：`9f3a-6db73485-6bedd229`）**：
+   - 更新 `index.html` 中 `#start[data-agent-code]` 属性值；
+   - 同步更新 `index.html` 折叠备用区的静态链接 `[data-cloud-share]` `href`（`https://clawling.com/zh/nest/share/<code>`）与 `[data-agent-code]` 文本（供禁用 JS 兜底）；
+   - `cloud.js` 会自动读取 `data-agent-code` 生成 `clawchat://shared-agent?code=...` 唤起链接与一键复制内容。
+2. **校验与构建**：
+   ```sh
+   npm run build
+   npm test
+   ```
+   确认 `tests/cloud-ui.test.mjs`、`tests/tavern-telemetry.test.mjs` 与 `tests/docs.test.mjs` 全绿。
+3. **上线（需明确授权）**：
+   - 如新增了 `migrations/*.sql`，先执行远端 D1 迁移：`npx wrangler d1 migrations apply DB --remote`；
+   - 发布 Worker 与静态资源：`npm run deploy`；
+   - 切完分享码或新版本后，确认不触发任何测试机使用公开分享链接克隆，且内部 QA 容器已关闭客户端遥测防污染留存指标。
