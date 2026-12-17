@@ -756,7 +756,7 @@ test('worker mounts POST /api/tavern/events and GET /api/tavern/stats with Beare
   f.db.close();
 });
 
-test('activation_funnel accurately tracks opened -> boot_ready -> api_setup -> card_ready -> aha_3turns_48h', async () => {
+test('activation_funnel tracks opened -> boot_ready -> card_ready -> first_chat -> aha_3turns_48h and decouples card_ready from custom api_setup', async () => {
   const f = setupWorker();
   const d0 = '2026-12-01';
   const queryNow = Date.parse('2026-12-15T12:00:00+08:00');
@@ -766,18 +766,18 @@ test('activation_funnel accurately tracks opened -> boot_ready -> api_setup -> c
     st_boot: { opens: 1, ready_count: 0, bounce_count: 1, sw_cached_count: 0, ready_ms_p50: null, ready_ms_p95: null, device_counts: { ios: 1, android: 0, desktop: 0, unknown: 0 } },
   }));
 
-  // U2: boot_ready only (API setup failed)
+  // U2: boot_ready only (API setup failed, no card)
   await f.ingest(zeroPayload(crypto.randomUUID(), d0, {
     st_api_setup: { attempts: 2, ok_count: 0, fail_count: 2 },
   }));
 
-  // U3: api_setup only (no card imported, char_bucket '0')
+  // U3: custom api_setup ok, but no card imported (char_bucket '0') -> stops at boot_ready, counted in counts.api_setup
   await f.ingest(zeroPayload(crypto.randomUUID(), d0, {
     st_api_setup: { attempts: 1, ok_count: 1, fail_count: 0 },
     st_asset_snapshot: { char_bucket: '0', worldbook_bucket: '0', preset_bucket: '0', max_turns_bucket: '0' },
   }));
 
-  // U4: card_ready via web_ui_ok, only 2 turns in 48h, then 5 turns on D4 (NOT aha_3turns_48h)
+  // U4: card_ready via web_ui_ok, 2 turns in 48h, then 5 turns on D4 (reaches first_chat, NOT aha_3turns_48h)
   const u4 = crypto.randomUUID();
   await f.ingest(zeroPayload(u4, d0, {
     st_api_setup: { attempts: 1, ok_count: 1, fail_count: 0 },
@@ -788,7 +788,7 @@ test('activation_funnel accurately tracks opened -> boot_ready -> api_setup -> c
     st_chat_turn: { total: 5, ok_count: 5, err_4xx: 0, err_5xx: 0, aborted_count: 0, stream_count: 5, non_stream_count: 0, dur_lt10s: 5, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0, ttfb_p50_ms: 500, ttfb_p95_ms: 900 },
   }));
 
-  // U5: aha_3turns_48h across D0 (1 turn) + D1 (2 turns)
+  // U5: aha_3turns_48h across D0 (1 turn) + D1 (2 turns) with custom api_setup
   const u5 = crypto.randomUUID();
   await f.ingest(zeroPayload(u5, d0, {
     st_api_setup: { attempts: 1, ok_count: 1, fail_count: 0 },
@@ -812,7 +812,7 @@ test('activation_funnel accurately tracks opened -> boot_ready -> api_setup -> c
     st_chat_turn: { total: 1, ok_count: 1, err_4xx: 0, err_5xx: 0, aborted_count: 0, stream_count: 1, non_stream_count: 0, dur_lt10s: 1, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0, ttfb_p50_ms: 500, ttfb_p95_ms: 900 },
   }));
 
-  // U7: D0 (2 turns at 12:00) + D2 (1 turn at 20:00 = 56h > 48h -> NOT aha_3turns_48h)
+  // U7: D0 (2 turns at 12:00) + D2 (1 turn at 20:00 = 56h > 48h -> first_chat, NOT aha_3turns_48h)
   const u7 = crypto.randomUUID();
   await f.ingest(zeroPayload(u7, d0, {
     sent_at: Date.parse('2026-12-01T12:00:00+08:00'),
@@ -825,23 +825,58 @@ test('activation_funnel accurately tracks opened -> boot_ready -> api_setup -> c
     st_chat_turn: { total: 1, ok_count: 1, err_4xx: 0, err_5xx: 0, aborted_count: 0, stream_count: 1, non_stream_count: 0, dur_lt10s: 1, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0, ttfb_p50_ms: 500, ttfb_p95_ms: 900 },
   }));
 
+  // U8: Cloud default-API user who imports a card WITHOUT custom api_setup and chats 0 turns -> MUST count in card_ready, NOT api_setup!
+  await f.ingest(zeroPayload(crypto.randomUUID(), d0, {
+    st_api_setup: { attempts: 0, ok_count: 0, fail_count: 0 },
+    st_card_import: { web_ui_ok: 1, web_ui_fail: 0, nora_mcp_ok: 0, nora_mcp_fail: 0, err_compressed_photo: 0, err_invalid_format: 0, err_other: 0 },
+    st_asset_snapshot: { char_bucket: '1', worldbook_bucket: '0', preset_bucket: '0', max_turns_bucket: '0' },
+  }));
+
+  // U9: Cloud default-API user who chats 4 turns on D0 WITHOUT custom api_setup -> MUST count in card_ready, first_chat, aha_3turns_48h, and NOT inflate api_setup!
+  await f.ingest(zeroPayload(crypto.randomUUID(), d0, {
+    st_api_setup: { attempts: 0, ok_count: 0, fail_count: 0 },
+    st_asset_snapshot: { char_bucket: '1', worldbook_bucket: '0', preset_bucket: '0', max_turns_bucket: '1-9' },
+    st_chat_turn: { total: 4, ok_count: 4, err_4xx: 0, err_5xx: 0, aborted_count: 0, stream_count: 4, non_stream_count: 0, dur_lt10s: 4, dur_s10_30: 0, dur_s30_60: 0, dur_s60_120: 0, dur_gt120s: 0, ttfb_p50_ms: 400, ttfb_p95_ms: 800 },
+  }));
+
+  // U10: Pure ClawChat MCP-only user (forged card via Nora MCP, never opened ST Web UI yet)
+  await f.ingest(zeroPayload(crypto.randomUUID(), d0, {
+    st_boot: { opens: 0, ready_count: 0, bounce_count: 0, sw_cached_count: 0, ready_ms_p50: null, ready_ms_p95: null, device_counts: { ios: 0, android: 0, desktop: 0, unknown: 0 } },
+    st_card_import: { web_ui_ok: 0, web_ui_fail: 0, nora_mcp_ok: 1, nora_mcp_fail: 0, err_compressed_photo: 0, err_invalid_format: 0, err_other: 0 },
+    st_asset_snapshot: { char_bucket: '1', worldbook_bucket: '0', preset_bucket: '0', max_turns_bucket: '0' },
+    nora_mcp_assist: { card_search_ok: 1, card_search_fail: 0, card_import_ok: 1, card_import_fail: 0, ext_install_ok: 0, ext_install_fail: 0, chat_companion_ok: 0, config_help_ok: 0, config_help_fail: 0 },
+  }));
+
   const res = await f.directStats('from=2026-12-01&to=2026-12-01', queryNow);
   assert.equal(res.status, 200);
   const data = await res.json();
-  assert.equal(data.activation_funnel.cohort_size, 7);
+  assert.equal(data.activation_funnel.cohort_size, 10);
   assert.deepEqual(data.activation_funnel.counts, {
-    opened: 7,
-    boot_ready: 6,
+    opened: 10,
+    boot_ready: 8,
     api_setup: 5,
-    card_ready: 4,
-    aha_3turns_48h: 2,
+    card_ready: 6,
+    first_chat: 5,
+    aha_3turns_48h: 3,
+  });
+  assert.deepEqual(data.activation_funnel.milestones, {
+    custom_api_setup: 5,
+    card_ready_any: 7,
+    mcp_used: 2,
+    mcp_only_no_boot: 1,
   });
   assert.deepEqual(
     data.activation_funnel.steps.map(s => s.step),
-    ['opened', 'boot_ready', 'api_setup', 'card_ready', 'aha_3turns_48h'],
+    ['opened', 'boot_ready', 'card_ready', 'first_chat', 'aha_3turns_48h'],
   );
-  assert.equal(data.activation_funnel.steps[4].count, 2);
-  assert.equal(data.activation_funnel.steps[4].rate_from_previous, 2 / 4);
+  // Every sequential step conversion rate must lie in [0, 1]
+  for (const step of data.activation_funnel.steps) {
+    assert.ok(step.rate_from_previous >= 0 && step.rate_from_previous <= 1, `invalid rate_from_previous on ${step.step}: ${step.rate_from_previous}`);
+  }
+  assert.equal(data.activation_funnel.steps[2].rate_from_previous, 6 / 8); // card_ready / boot_ready
+  assert.equal(data.activation_funnel.steps[3].rate_from_previous, 5 / 6); // first_chat / card_ready
+  assert.equal(data.activation_funnel.steps[4].count, 3);
+  assert.equal(data.activation_funnel.steps[4].rate_from_previous, 3 / 5); // aha_3turns_48h / first_chat
   f.db.close();
 });
 
@@ -1245,6 +1280,7 @@ test('cohort activation_funnel stays invariant to query `to` by bounding each in
     boot_ready: 1,
     api_setup: 0,
     card_ready: 0,
+    first_chat: 0,
     aha_3turns_48h: 0,
   });
   assert.deepEqual(wide.activation_funnel.counts, narrow.activation_funnel.counts);
@@ -1333,6 +1369,43 @@ test('guardrails_l2 boot latency_samples counts rollups where ready_ms_p50 is nu
   assert.equal(data.guardrails_l2.boot.overall.latency_samples, 1);
   assert.equal(data.guardrails_l2.boot.by_device.ios.latency_samples, 1);
   assert.equal(data.guardrails_l2.boot.by_device.ios.ready_ms_p95, 2500);
+  f.db.close();
+});
+
+test('guardrails_l2 boot reports ready_rate and unfinished_count when mobile WebView stalls without firing pagehide bounce', async () => {
+  const f = setupWorker();
+  const day = '2026-12-17';
+  const queryNow = Date.parse('2026-12-17T15:00:00+08:00');
+
+  // Reproduces real mobile WebView pattern: opens=4, ready_count=1, bounce_count=0 (3 unfinished loads)
+  await f.ingest(zeroPayload(crypto.randomUUID(), day, {
+    st_boot: {
+      opens: 4,
+      ready_count: 1,
+      bounce_count: 0,
+      sw_cached_count: 1,
+      ready_ms_p50: 3200,
+      ready_ms_p95: 3200,
+      device_counts: { ios: 4, android: 0, desktop: 0, unknown: 0 },
+    },
+  }));
+
+  const data = await (await f.directStats(`from=${day}&to=${day}`, queryNow)).json();
+  const overall = data.guardrails_l2.boot.overall;
+  assert.equal(overall.opens, 4);
+  assert.equal(overall.ready_count, 1);
+  assert.equal(overall.bounce_count, 0);
+  assert.equal(overall.unfinished_count, 3);
+  assert.equal(overall.ready_rate, 0.25);
+  assert.equal(overall.bounce_rate, 0);
+
+  const ios = data.guardrails_l2.boot.by_device.ios;
+  assert.equal(ios.unfinished_count, 3);
+  assert.equal(ios.ready_rate, 0.25);
+
+  const android = data.guardrails_l2.boot.by_device.android;
+  assert.equal(android.unfinished_count, 0);
+  assert.equal(android.ready_rate, null);
   f.db.close();
 });
 

@@ -10,7 +10,7 @@ const RETENTION_DAYS = [1, 7, 14, 28];
 const CHANNELS = new Set(['all', ...contract.channels]);
 const VERSION_RE = new RegExp(contract.patterns.version);
 const DEVICES = contract.devices;
-const FUNNEL_STEPS = ['opened', 'boot_ready', 'api_setup', 'card_ready', 'aha_3turns_48h'];
+const FUNNEL_STEPS = ['opened', 'boot_ready', 'card_ready', 'first_chat', 'aha_3turns_48h'];
 
 const MCP_SUM_EXPR =
   'mcp_card_search_ok + mcp_card_search_fail + mcp_card_import_ok + mcp_card_import_fail + ' +
@@ -121,7 +121,14 @@ function summarizeCohort(installations, rollups, todayMs) {
     boot_ready: 0,
     api_setup: 0,
     card_ready: 0,
+    first_chat: 0,
     aha_3turns_48h: 0,
+  };
+  const milestones = {
+    custom_api_setup: 0,
+    card_ready_any: 0,
+    mcp_used: 0,
+    mcp_only_no_boot: 0,
   };
 
   const retTotals = {
@@ -161,6 +168,7 @@ function summarizeCohort(installations, rollups, todayMs) {
     let chatOkTotal = 0;
     let chatOk48h = 0;
     let usedMcpBeforeD7 = false;
+    let usedMcpWindow = false;
     const activeOffsets = new Set();
 
     for (const r of rows) {
@@ -186,20 +194,33 @@ function summarizeCohort(installations, rollups, todayMs) {
         chatOk48h += okTurns;
       }
       if (okTurns >= 1) activeOffsets.add(offset);
-      if (offset <= 6 && (r.mcp_uses || 0) > 0) usedMcpBeforeD7 = true;
+      if ((r.mcp_uses || 0) > 0) {
+        usedMcpWindow = true;
+        if (offset <= 6) usedMcpBeforeD7 = true;
+      }
     }
 
     const reachedAha = chatOk48h >= 3;
-    const reachedOpened = hasOpened || hasBootReady || hasApiSetup || hasCardReady || chatOkTotal >= 1;
+    const reachedOpened =
+      hasOpened || hasBootReady || hasApiSetup || hasCardReady || chatOkTotal >= 1 || usedMcpWindow;
     const reachedBootReady = reachedOpened && (hasBootReady || hasApiSetup || chatOkTotal >= 1);
-    const reachedApiSetup = reachedBootReady && (hasApiSetup || chatOkTotal >= 1);
-    const reachedCardReady = reachedApiSetup && (hasCardReady || chatOkTotal >= 1);
-    const reachedAhaStep = reachedCardReady && reachedAha;
+    const reachedCardReady = reachedBootReady && (hasCardReady || chatOkTotal >= 1);
+    const reachedFirstChat = reachedCardReady && chatOkTotal >= 1;
+    const reachedAhaStep = reachedFirstChat && reachedAha;
 
     if (reachedOpened) counts.opened++;
     if (reachedBootReady) counts.boot_ready++;
-    if (reachedApiSetup) counts.api_setup++;
+    if (hasApiSetup) {
+      counts.api_setup++;
+      milestones.custom_api_setup++;
+    }
+    if (hasCardReady || chatOkTotal >= 1) milestones.card_ready_any++;
+    if (usedMcpWindow) {
+      milestones.mcp_used++;
+      if (!reachedBootReady) milestones.mcp_only_no_boot++;
+    }
     if (reachedCardReady) counts.card_ready++;
+    if (reachedFirstChat) counts.first_chat++;
     if (reachedAhaStep) counts.aha_3turns_48h++;
 
     for (const k of RETENTION_DAYS) {
@@ -251,6 +272,7 @@ function summarizeCohort(installations, rollups, todayMs) {
     activation_funnel: {
       cohort_size: cohortSize,
       counts,
+      milestones,
       steps,
     },
     retention_cohort: {
@@ -332,11 +354,14 @@ function emptyBootAcc() {
 }
 
 function finalizeBootAcc(acc) {
+  const unfinishedCount = Math.max(0, acc.opens - acc.ready_count - acc.bounce_count);
   return {
     opens: acc.opens,
     ready_count: acc.ready_count,
     bounce_count: acc.bounce_count,
+    unfinished_count: unfinishedCount,
     sw_cached_count: acc.sw_cached_count,
+    ready_rate: rate(acc.ready_count, acc.opens),
     bounce_rate: rate(acc.bounce_count, acc.opens),
     sw_cache_hit_rate: rate(acc.sw_cached_count, acc.opens),
     ready_ms_p50: percentile(acc.p50Samples, 0.5),
