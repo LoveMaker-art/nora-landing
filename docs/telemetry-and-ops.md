@@ -1,6 +1,6 @@
 # 留存遥测与官网运维手册
 
-本页是 `nora-landing` 负责的 **Nora Tavern 3.0 匿名留存遥测服务端（`tavern-telemetry/1`）** 与 **官网灰度投放运维** 的唯一权威手册。
+本页是 `nora-landing` 负责的 **Nora Tavern 3.0 匿名留存遥测服务端（`tavern-telemetry/1`）**、**鲸栖（WhaleNest）物理隔离匿名遥测服务端（`agent-telemetry/1`）** 与 **官网灰度投放运维** 的唯一权威手册。
 
 ---
 
@@ -9,8 +9,11 @@
 | 方法与路径 | 鉴权 | 职责与实现文件 |
 | --- | --- | --- |
 | `POST /api/tavern/events` | 公开写入（`LAUNCHER_RATE_LIMITER`，`tavern:<ip>` 60 req/min） | 接收原版 ST 匿名每日聚合遥测（`server/tavern.mjs`） |
-| `POST /api/tavern/admin/internal-installs` | `Authorization: Bearer <STATS_READ_KEY>` | 幂等批量登记内部测试机（接收 `{ install_ids?, install_hashes? }`，写入 `tavern_internal_installs` 并刷新聚合缓存版本） |
-| `GET /api/tavern/stats` | `Authorization: Bearer <STATS_READ_KEY>` + 聚合缓存 | 查询激活漏斗、留存队列、粘性与 L2 护栏（默认排除内部测试机，`?include_internal=1\|only` 可联查或单查测试机，`server/tavern-stats.mjs`） |
+| `POST /api/tavern/admin/internal-installs` | `Authorization: Bearer <STATS_READ_KEY>` | 幂等批量登记诺拉内部测试机（接收 `{ install_ids?, install_hashes? }`，写入 `tavern_internal_installs` 并刷新 `tavern` 聚合缓存版本） |
+| `GET /api/tavern/stats` | `Authorization: Bearer <STATS_READ_KEY>` + 聚合缓存 | 查询诺拉激活漏斗、留存队列、粘性与 L2 护栏（默认排除内部测试机，`?include_internal=1\|only` 可联查或单查测试机，`server/tavern-stats.mjs`） |
+| `POST /api/whalenest/events` | 公开写入（`LAUNCHER_RATE_LIMITER`，`whalenest:<ip>` 60 req/min） | 接收鲸栖匿名每日聚合遥测（`server/whalenest.mjs`，与 `tavern_*` 物理隔离） |
+| `POST /api/whalenest/admin/internal-installs` | `Authorization: Bearer <STATS_READ_KEY>` | 幂等批量登记鲸栖内部测试机（单次各列表 ≤ 500，写入 `whalenest_internal_installs` 并仅刷新独立 `whalenest` 缓存版本） |
+| `GET /api/whalenest/stats` | `Authorization: Bearer <STATS_READ_KEY>` + 独立聚合缓存 | 查询鲸栖 5 步漏斗、留存队列、粘性、载体/多模态汇总与稳定性护栏（`server/whalenest-stats.mjs`） |
 | `POST /api/events` / `GET /api/stats` | 公开 CORS 写入 / Bearer 读 | 官网页面访问与点击统计（见 [analytics-api.md](analytics-api.md)） |
 | `GET /api/download/:platform` | 公开读（15 分钟定时刷新源） | 历史安装包下载解析（见 [downloads.md](downloads.md)） |
 | `/api/launcher/*` | 历史兼容路由 | 早期独立桌面启动器遥测与日志（相关文档见 `docs/archive/`） |
@@ -46,6 +49,16 @@
   - `stickiness_lness` & `engagement_depth`：近 7 天 `L1..L7` 粘性、周中位/均值对话轮次与资产分桶；
   - `nora_attribution`：对比「使用 Nora MCP 协助」与「纯 ST 使用」两组的 D7 留存与周中位轮次；
   - `guardrails_l2`：按整体与 `primary_device` 拆分的启动就绪率（`ready_rate`）、未完成加载数（`unfinished_count`，兼容不触发 `pagehide` 的移动端 WebView）、跳出率与启动耗时、聊天错误率、导卡失败与压缩图占比、MCP 失败率。
+
+---
+
+## 2.5 鲸栖（WhaleNest）物理隔离遥测契约（`agent-telemetry/1`）
+
+为与诺拉酒馆 `tavern_*` 保持 100% 物理隔离零污染，鲸栖使用独立路由 `/api/whalenest/*`、独立 D1 迁移 `migrations/0011_whalenest_telemetry.sql` 与独立聚合缓存修订键 `whalenest-internal-rev-v1`：
+
+- **强白名单与域隔离哈希（`server/whalenest-contract.json` & `server/whalenest.mjs`）**：严格校验 `schema = "agent-telemetry/1"`、`project_id = "whale-nest"`、11 项非负整数 `core`、16 项非负整数 `features` 及最多 4 项低基数枚举 `snapshots`（`carrier_mode`、`persona_mode`、`proactive_enabled`、`qq_linked`），单包硬限 `8192` 字节；`install_id`（UUID v4）经 `HMAC-SHA256("whalenest:" + install_id, VISITOR_HASH_SECRET)` 落库，不存明文 ID 或 IP；支持紧急暂停开关 `WHALENEST_TELEMETRY_PAUSED=true|1`。
+- **3 张独立 D1 表（`migrations/0011_whalenest_telemetry.sql`）**：`whalenest_installations`、`whalenest_daily_rollups`、`whalenest_internal_installs`（绝不读写 `tavern_*`）。
+- **统计查询（`GET /api/whalenest/stats`，`server/whalenest-stats.mjs`）**：支持 `from`、`to`、`channel=all|stable|beta|canary|dev`、`version`、`platform=all|clawnest|local` 与 `include_internal=0|1|only`，输出严格递减 5 步 `activation_funnel`（`booted → setup_ready → first_value → aha_48h → retained_d1`）、`retention_cohort`（`user_turns_ok >= 1`）、`stickiness_lness`、`guardrails` 与 `feature_summary`。
 
 ---
 

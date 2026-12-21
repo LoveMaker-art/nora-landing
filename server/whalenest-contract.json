@@ -1,0 +1,105 @@
+{
+  "schema": "agent-telemetry/1",
+  "project_id": "whale-nest",
+  "timezone": "Asia/Shanghai",
+  "maxBytes": 8192,
+  "maxInternalMarkItems": 500,
+  "dayWindow": {
+    "pastDays": 14,
+    "futureDays": 1
+  },
+  "sentAtWindowMs": {
+    "pastMs": 1209600000,
+    "futureMs": 300000
+  },
+  "limits": {
+    "maxCount": 1000000,
+    "maxDurationMs": 86400000
+  },
+  "patterns": {
+    "install_id": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+    "day": "^\\d{4}-\\d{2}-\\d{2}$",
+    "version": "^[0-9A-Za-z._-]{1,40}$"
+  },
+  "channels": [
+    "stable",
+    "beta",
+    "canary",
+    "dev"
+  ],
+  "platforms": [
+    "clawnest",
+    "local"
+  ],
+  "snapshots": {
+    "carrier_mode": [
+      "clawchat_only",
+      "qq_only",
+      "both"
+    ],
+    "persona_mode": [
+      "default",
+      "custom"
+    ],
+    "proactive_enabled": [
+      "on",
+      "off"
+    ],
+    "qq_linked": [
+      "yes",
+      "no"
+    ]
+  },
+  "fields": {
+    "root": [
+      "schema",
+      "project_id",
+      "install_id",
+      "day",
+      "channel",
+      "version",
+      "platform",
+      "sent_at",
+      "core",
+      "features",
+      "snapshots"
+    ],
+    "core": [
+      "boot_ok",
+      "boot_fail",
+      "setup_ready",
+      "user_turns_total",
+      "user_turns_ok",
+      "err_4xx",
+      "err_5xx",
+      "aborted",
+      "dur_gt30s",
+      "ttfb_p50_ms",
+      "ttfb_p95_ms"
+    ],
+    "features": [
+      "clawchat_user_turns",
+      "qq_user_turns",
+      "qq_group_turns",
+      "qq_bind_ok",
+      "qq_reconnect",
+      "proactive_sent",
+      "proactive_replied",
+      "diary_written",
+      "voice_msg_ok",
+      "voice_msg_fail",
+      "voice_call_ok",
+      "voice_call_fail",
+      "song_ok",
+      "song_fail",
+      "image_ok",
+      "image_fail"
+    ],
+    "snapshots": [
+      "carrier_mode",
+      "persona_mode",
+      "proactive_enabled",
+      "qq_linked"
+    ]
+  }
+}

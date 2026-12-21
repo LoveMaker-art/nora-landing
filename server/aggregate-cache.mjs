@@ -1,6 +1,7 @@
 const inFlight=new WeakMap();
 const quotaKey='https://noratavern.com/__nora_cache/d1-read-limit-v1';
 const tavernRevKey='https://noratavern.com/__nora_cache/tavern-internal-rev-v1';
+const whalenestRevKey='https://noratavern.com/__nora_cache/whalenest-internal-rev-v1';
 const DAY=86400000;
 const quotaError=error=>/D1.*daily row read limit|exceeded.*daily.*row.*read/i.test(String(error?.message||''));
 function client(response,state){
@@ -27,16 +28,23 @@ export async function bumpTavernCacheRevision({cache=globalThis.caches?.default,
  await put(cache,tavernRevKey,Response.json({rev}),30*86400);
 }
 
+export async function bumpWhalenestCacheRevision({cache=globalThis.caches?.default,rev=String(Date.now())}={}){
+ await put(cache,whalenestRevKey,Response.json({rev}),30*86400);
+}
+
 // Call only after authentication, and only for aggregate statistics, not raw logs.
 export async function aggregateRead(request,load,{cache=globalThis.caches?.default,ttl=1800}={}){
  const url=new URL(request.url);
  if(url.pathname==='/api/tavern/stats'){
   const revSaved=await match(cache,tavernRevKey);
   if(revSaved?.ok){try{const {rev}=await revSaved.json();if(rev)url.searchParams.set('__rev',String(rev));}catch{}}
+ }else if(url.pathname==='/api/whalenest/stats'){
+  const revSaved=await match(cache,whalenestRevKey);
+  if(revSaved?.ok){try{const {rev}=await revSaved.json();if(rev)url.searchParams.set('__rev',String(rev));}catch{}}
  }
  url.searchParams.sort();
  // Schema rollouts refresh only the affected aggregates, not the installation funnel.
- const version=url.pathname==='/api/stats'||url.pathname==='/api/tavern/stats'||url.pathname==='/api/launcher/stats'&&url.searchParams.get('view')==='problems'?'v2':'v1';
+ const version=url.pathname==='/api/stats'||url.pathname==='/api/tavern/stats'||url.pathname==='/api/whalenest/stats'||url.pathname==='/api/launcher/stats'&&url.searchParams.get('view')==='problems'?'v2':'v1';
  url.pathname='/__nora_cache/aggregate-'+version+url.pathname;
  const key=url.href,lastKey=key.replace('/aggregate-'+version,'/aggregate-last-'+version),saved=await match(cache,key);
  if(saved?.ok){await put(cache,lastKey,saved,7*86400);return client(saved,'hit');}
