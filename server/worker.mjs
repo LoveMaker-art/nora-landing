@@ -1,11 +1,13 @@
 import {download,refreshInstallers} from './downloads.mjs';
-import {aggregateRead,bumpTavernCacheRevision} from './aggregate-cache.mjs';
+import {aggregateRead,bumpTavernCacheRevision,bumpWhalenestCacheRevision} from './aggregate-cache.mjs';
 import {deploymentClicks} from './deployment-clicks.mjs';
 import {netdiskClicks} from './netdisk-clicks.mjs';
 import {collectLauncher,launcherStats} from './launcher.mjs';
 import {collectOperationLogs,operationLogs} from './launcher-logs.mjs';
 import {collectTavern,markInternalInstalls} from './tavern.mjs';
 import {tavernStats} from './tavern-stats.mjs';
+import {collectWhalenest,markWhalenestInternalInstalls} from './whalenest.mjs';
+import {whalenestStats} from './whalenest-stats.mjs';
 const ORIGINS = new Set(['https://noratavern.com', 'https://lovemaker-art.github.io']);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ALLOWED = {
@@ -118,6 +120,20 @@ export default {async scheduled(event,env,ctx) {ctx.waitUntil(refreshInstallers(
    return (inc==='1'||inc==='true'||inc==='only')
     ?await tavernStats(request,env)
     :await aggregateRead(request,()=>tavernStats(request,env));
+  }
+  if(url.pathname==='/api/whalenest/events'&&request.method==='POST')return await collectWhalenest(request,env,visitorHash);
+  if(url.pathname==='/api/whalenest/admin/internal-installs'&&request.method==='POST') {
+   if(!env.STATS_READ_KEY||!await secretMatches(request.headers.get('Authorization'),`Bearer ${env.STATS_READ_KEY}`))return json({error:'unauthorized'},401);
+   const res=await markWhalenestInternalInstalls(request,env,visitorHash);
+   if(res.ok){try{const body=await res.clone().json();if(body?.newly_marked_count>0)await bumpWhalenestCacheRevision();}catch{}}
+   return res;
+  }
+  if(url.pathname==='/api/whalenest/stats'&&request.method==='GET') {
+   if(!env.STATS_READ_KEY||!await secretMatches(request.headers.get('Authorization'),`Bearer ${env.STATS_READ_KEY}`))return json({error:'unauthorized'},401);
+   const inc=url.searchParams.get('include_internal');
+   return (inc==='1'||inc==='true'||inc==='only')
+    ?await whalenestStats(request,env)
+    :await aggregateRead(request,()=>whalenestStats(request,env));
   }
   if(url.pathname.startsWith('/api/download/'))return await download(request,env,ctx);
   if(url.pathname==='/api/events'&&request.method==='OPTIONS') {const origin=request.headers.get('Origin');return ORIGINS.has(origin)?new Response(null,{status:204,headers:{'Access-Control-Allow-Origin':origin,'Vary':'Origin','Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Access-Control-Max-Age':'3600'}}):json({error:'origin_not_allowed'},403);}
