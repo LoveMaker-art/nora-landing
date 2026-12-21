@@ -1,5 +1,5 @@
 export const deploymentCollectionStart='2026-10-09';
-export const deploymentAgentCode='6a55-d11ee32c-2da0281f';
+export const deploymentAgentCode='7d05-eb624d4b-dab145ab';
 export function deploymentClicks(actions,from,to){
  const firstCompleteDay='2026-10-10';
  const status=to<deploymentCollectionStart?'not_collected':from<firstCompleteDay?'partial':'ok';
