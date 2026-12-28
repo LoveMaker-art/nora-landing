@@ -66,7 +66,7 @@
 
 官网当前以 **ClawChat 云端添加** 为唯一主安装路径（见 `index.html` 与 `cloud.js`）：
 
-1. **切换最新云端分享码（当前：`d979-e94cdc74-e64bc91a`）**：
+1. **切换最新云端分享码（当前：`a3b3-c26b33ad-e682c3de`）**：
    - 更新 `index.html` 中 `#start[data-agent-code]` 属性值；
    - 同步更新 `index.html` 折叠备用区的静态链接 `[data-cloud-share]` `href`（`https://clawling.com/zh/nest/share/<code>`）与 `[data-agent-code]` 文本（供禁用 JS 兜底）；
    - 同步更新 `server/deployment-clicks.mjs` 的 `deploymentAgentCode` 与 `tests/deployment-entries.test.mjs`；

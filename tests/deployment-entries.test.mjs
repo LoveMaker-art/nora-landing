@@ -10,7 +10,7 @@ const rows=[
 ];
 test('deployment entries exclude legacy mixed clicks and retain distinct counts',()=>{
  const d=deploymentClicks(rows,'2026-10-10','2026-10-11');
- assert.equal(d.status,'ok');assert.equal(d.agent_code,'d979-e94cdc74-e64bc91a');
+ assert.equal(d.status,'ok');assert.equal(d.agent_code,'a3b3-c26b33ad-e682c3de');
  assert.deepEqual(d.local.clawchat,{clicks:3,visitors:2});
  assert.deepEqual(d.cloud.clawchat,{clicks:5,visitors:4});
  assert.deepEqual(d.cloud.add,{clicks:7,visitors:6});
